@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tsarun"
+version = "0.1.0"
+description = "Meta-orchestrator and upstream pipeline catalog for short-read, long-read, and hybrid cancer genomics and tumor-specific antigen (TSA) workflows feeding tsamerge"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.9"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+runplz = ["runplz>=5.0.0"]
+tsamerge = ["tsamerge>=0.6.14"]
+all = ["runplz>=5.0.0", "tsamerge>=0.6.14"]
+dev = ["pytest>=8.0", "ruff>=0.6.0", "ty>=1.1,<2"]
+
+[project.scripts]
+tsarun = "tsarun.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tsarun*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ty.environment]
+python-version = "3.9"
+
+[tool.ty.src]
+include = ["tsarun"]
+
+[tool.ty.rules]
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"

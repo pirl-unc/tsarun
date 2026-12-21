@@ -1,0 +1,90 @@
+# Example multi-timepoint (T0, T1) and multi-modality (ILMN, PacBio, ONT) patient manifest.
+sample_id: PT01
+cancer_type: SKCM
+genome: GRCh38
+genome_fasta: /ref/GRCh38.fa
+annotation_gtf: /ref/gencode.v45.annotation.gtf
+ensembl_release: 115
+hla_alleles:
+  - HLA-A*02:01
+  - HLA-A*24:02
+  - HLA-B*07:02
+  - HLA-B*44:02
+  - HLA-C*05:01
+  - HLA-C*07:02
+
+# Matched normal DNA shared across timepoints
+normal_datasets:
+  - sequencing: ILMN
+    role: normal_dna
+    assay: WGS
+    reads_1: /data/PT01/normal_ilmn_R1.fastq.gz
+    reads_2: /data/PT01/normal_ilmn_R2.fastq.gz
+  - sequencing: PacBio
+    role: normal_dna
+    assay: WGS
+    bam: /data/PT01/normal_pacbio_hifi.bam
+    bai: /data/PT01/normal_pacbio_hifi.bam.bai
+  - sequencing: ONT
+    role: normal_dna
+    assay: WGS
+    bam: /data/PT01/normal_ont.bam
+    bai: /data/PT01/normal_ont.bam.bai
+
+timepoints:
+  T0:
+    sample_name: PT01_T0
+    datasets:
+      - sequencing: ILMN
+        role: tumor_dna
+        assay: WGS
+        reads_1: /data/PT01/T0_tumor_ilmn_R1.fastq.gz
+        reads_2: /data/PT01/T0_tumor_ilmn_R2.fastq.gz
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        reads_1: /data/PT01/T0_rna_ilmn_R1.fastq.gz
+        reads_2: /data/PT01/T0_rna_ilmn_R2.fastq.gz
+      - sequencing: PacBio
+        role: tumor_dna
+        assay: WGS
+        bam: /data/PT01/T0_tumor_pacbio_hifi.bam
+        bai: /data/PT01/T0_tumor_pacbio_hifi.bam.bai
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: Kinnex
+        bam: /data/PT01/T0_rna_pacbio_kinnex.bam
+        bai: /data/PT01/T0_rna_pacbio_kinnex.bam.bai
+      - sequencing: ONT
+        role: tumor_dna
+        assay: WGS
+        bam: /data/PT01/T0_tumor_ont.bam
+        bai: /data/PT01/T0_tumor_ont.bam.bai
+      - sequencing: ONT
+        role: tumor_rna
+        assay: cDNA
+        reads_1: /data/PT01/T0_rna_ont_cdna.fastq.gz
+
+  T1:
+    sample_name: PT01_T1
+    datasets:
+      - sequencing: ILMN
+        role: tumor_dna
+        assay: WGS
+        reads_1: /data/PT01/T1_tumor_ilmn_R1.fastq.gz
+        reads_2: /data/PT01/T1_tumor_ilmn_R2.fastq.gz
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        reads_1: /data/PT01/T1_rna_ilmn_R1.fastq.gz
+        reads_2: /data/PT01/T1_rna_ilmn_R2.fastq.gz
+      - sequencing: PacBio
+        role: tumor_dna
+        assay: WGS
+        bam: /data/PT01/T1_tumor_pacbio_hifi.bam
+        bai: /data/PT01/T1_tumor_pacbio_hifi.bam.bai
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: Kinnex
+        bam: /data/PT01/T1_rna_pacbio_kinnex.bam
+        bai: /data/PT01/T1_rna_pacbio_kinnex.bam.bai

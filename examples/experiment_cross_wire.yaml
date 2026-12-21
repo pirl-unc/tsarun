@@ -1,0 +1,65 @@
+# Cross-wired multi-pipeline benchmark across short-read (ILMN), long-read (PacBio/ONT),
+# hybrid (ILMN+PacBio), and longitudinal (T0, T1, joint T0+T1) runs feeding tsamerge.
+name: multimodal_tsa_benchmark
+profile: singularity
+mhc_predictor: mhcflurry
+run_tsamerge: true
+tsamerge_preset: mutant-only
+
+matrix:
+  timepoint_groups:
+    - [T0]
+    - [T1]
+    - [T0, T1]
+  sequencing_groups:
+    - [ILMN]
+    - [PacBio]
+    - [ILMN, PacBio]
+    - [ONT]
+
+  # Self-contained end-to-end TSA pipelines (run their own native ORF + epitope selection without Topiary)
+  native_tsa_pipelines:
+    - lens
+    - nextneopi
+    - nf-core/oncoanalyser
+  rescore_native_with_topiary: false
+
+  # Stage-1 genomics x Stage-2 ORF x Stage-3 Epitope cross-wiring
+  # Incompatible modality combinations (e.g. nf-core/pacsomatic on ILMN) are automatically
+  # pruned and explicitly logged in plan.json / dag.md.
+  genomics:
+    - magnetar
+    - immunonx
+    - nexus
+    - nf-core/pacsomatic
+    - wf-somatic-variation
+  orf_methods:
+    - varcode
+    - varcode+oncoref
+    - isovar
+    - exacto
+  epitope_methods:
+    - topiary
+
+# Explicit additional tracks (e.g., Exacto directly into tsamerge without Topiary,
+# LENS report rescored by Topiary, and pVACtools native epitope track downstream of immunoNX)
+tracks:
+  - run_id: mag_pacbio_exacto_direct_t0
+    timepoints: [T0]
+    sequencing: [PacBio]
+    genomics: magnetar
+    orf_method: exacto
+    epitope_method: tsamerge
+
+  - run_id: immunonx_ilmn_pvactools_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    genomics: immunonx
+    epitope_method: pvactools
+
+  - run_id: lens_ilmn_rescored_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    genomics: lens
+    orf_method: lens
+    epitope_method: topiary

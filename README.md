@@ -1,0 +1,85 @@
+# tsarun
+
+**Meta-orchestrator and upstream pipeline catalog for short-read, long-read, and hybrid cancer genomics and tumor-specific antigen (TSA) workflows feeding [`tsamerge`](https://github.com/pirl-unc/tsamerge).**
+
+`tsarun` keeps `tsamerge` thin and pure-Python by handling all heavyweight upstream orchestration in one declarative, auditable layer:
+
+```mermaid
+flowchart LR
+    A["Case YAML\n(T0, T1, T0+T1 × ILMN, PacBio, ONT)"] --> B["tsarun planner\n(dedup + modality checks + audit log)"]
+    B --> S1["Stage 1: Cancer Genomics\nMagnetar · immunoNX · Nexus · nf-core/sarek\nnf-core/pacsomatic · lrsomatic · EPI2ME · HiFi-WDL · varlociraptor"]
+    B --> E2E["End-to-End Native TSA\nLENS (RAFT) · nextNEOpi · nf-core/oncoanalyser\nnf-neoant · NeoDisc · pTuneos · EGG · OpenVax"]
+    S1 --> S2["Stage 2: ORF / Proteoforms\nvarcode · varcode+oncoref · Isovar · Exacto · moPepGen · iPepGen"]
+    S2 --> S3["Stage 3: Epitope Selection\nTopiary · Vaxrank · pVACtools · nf-core/epitopeprediction · ScanNeo2 · SNAF · MuPeXI"]
+    E2E --> M["Stage 4: tsamerge merge --runs runs.json"]
+    S2 -. "direct (no Topiary)" .-> M
+    S3 --> M
+```
+
+## Key Capabilities
+
+1. **Curated Catalog of 40 Real Upstream Pipelines (`tsarun catalog`):**
+   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/epitopeprediction`, `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+   - **RAFT / Nextflow:** `LENS` (defaults to `immunoNX` genomics and runs its own native ORF + epitope table without requiring Topiary).
+   - **Snakemake:** `ScanNeo2`, `snakemake-workflows/dna-seq-varlociraptor` (native multi-timepoint tumor/normal/relapse), `snakemake-workflows/dna-seq-neoantigen-prediction`, `WestGermanGenomeCenter/pacbio_variants`, `pTuneos`, `EGG` (`epitope_generation_gateway`).
+   - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `PacificBiosciences/HiFi-somatic-WDL`.
+   - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`.
+2. **Automatic Cross-Wiring & Stage Deduplication:**
+   - Run Stage-1 genomics **once** (e.g., `Magnetar` or `nf-core/oncoanalyser` or `Nexus`), then fan out its materialized VCFs, RNA BAMs, fusions, and HLA calls into `varcode`, `varcode+oncoref`, `Isovar`, `Exacto`, `pVACtools`, and `Topiary`.
+   - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id`.
+3. **Short-Read, Long-Read, Hybrid & Multi-Timepoint Aware:**
+   - First-class handling of `ILMN`, `PacBio`, `ONT`, `ILMN+PacBio`, `ILMN+ONT`, and longitudinal `T0`, `T1`, `T0+T1`.
+   - Automatically inserts `samtools merge` for hybrid/joint RNA BAMs, `bcftools concat` for joint multi-timepoint VCFs, and companion RNA aligners (`nf-core/rnaseq`, `wf-transcriptomes`) when pairing DNA-only somatic pipelines with `Isovar` or `Exacto`.
+   - Explicitly logs every pruned/incompatible combination in `plan.json` and `dag.md` — never silently dropping requested tracks.
+4. **Native `tsamerge` Integration & Safe Execution Backends:**
+   - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
+   - Defaults to safe **script bundle emission** (`--backend script`): writes `plan.json`, `dag.md` (with Mermaid diagram), per-pipeline samplesheets/configs under `configs/`, executable per-step scripts under `scripts/`, `run_all.sh`, and a ready-to-dispatch `runplz_app.py` (for Slurm, GCP, AWS, Modal, Brev, Colab, SSH, or local Docker).
+   - Supports `--backend local` (topological subprocess execution with output-materialization resume) and `--backend runplz` (cloud/HPC dispatch).
+
+## Quickstart
+
+```bash
+pip install -e ".[dev]"
+
+# Browse all registered pipelines (filter by engine, stage, or read modality)
+tsarun catalog
+tsarun catalog --long-read --stage genomics
+tsarun catalog --engine nextflow
+tsarun catalog --native-epitopes
+tsarun describe magnetar
+tsarun describe nf-core/pacsomatic
+
+# Compile a reproducible cross-wired execution bundle + tsamerge runs manifest
+tsarun plan \
+  --case examples/patient_longitudinal_multimodal.yaml \
+  --experiment examples/experiment_cross_wire.yaml \
+  -o ./out_PT01
+
+# Or plan inline without an experiment YAML:
+tsarun plan \
+  --case examples/patient_longitudinal_multimodal.yaml \
+  --timepoints T0 --timepoints T0+T1 \
+  --sequencing ILMN --sequencing PacBio --sequencing ILMN+PacBio \
+  --genomics magnetar --genomics nf-core/pacsomatic \
+  --orf varcode --orf varcode+oncoref --orf isovar --orf exacto \
+  --epitope topiary \
+  --native-tsa lens --native-tsa nextneopi \
+  -o ./out_inline
+
+# Execute locally with output caching/resume, or emit/submit via runplz:
+tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend local
+tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm
+```
+
+See [docs/pipeline_catalog.md](docs/pipeline_catalog.md) for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
+
+## Development
+
+```bash
+./lint.sh   # ruff check + ty check --error-on-warning
+./test.sh   # pytest tests
+```
+
+## License
+
+Apache License 2.0.
