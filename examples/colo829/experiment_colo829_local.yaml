@@ -30,11 +30,12 @@ tsamerge:
   pdf_report: true
 
 tracks:
-  # 1. Varcode alone (DNA-only) -> Topiary
+  # 1. Varcode alone (DNA-only from SMaHT DAC COLO829 truthset VCF) -> Topiary
   - run_id: smaht_ilmn_varcode_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset
+    genomics: ""
     orf_method: varcode
     epitope_method: topiary
     mhc_predictor: mhcflurry
@@ -48,7 +49,8 @@ tracks:
   - run_id: smaht_ilmn_oncoref_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset
+    genomics: ""
     orf_method: varcode+oncoref
     epitope_method: topiary
     mhc_predictor: mhcflurry
@@ -58,11 +60,12 @@ tracks:
       only_novel_epitopes: true
       use_germline_vcf: false
 
-  # 3. Patient Illumina RNA via Isovar -> Topiary
+  # 3. Patient Illumina RNA (CCLE SRR8615617) via Isovar -> Topiary
   - run_id: smaht_ilmn_isovar_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
     orf_method: isovar
     epitope_method: topiary
     mhc_predictor: mhcflurry
@@ -76,7 +79,8 @@ tracks:
   - run_id: smaht_ilmn_isovar_direct_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
     orf_method: isovar
     epitope_method: tsamerge
 
@@ -84,16 +88,18 @@ tracks:
   - run_id: smaht_ilmn_vaxrank_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
     orf_method: isovar
     epitope_method: vaxrank
     mhc_predictor: mhcflurry
 
-  # 6. Patient PacBio Kinnex long-read RNA via Isovar -> Topiary
+  # 6. Patient PacBio Kinnex long-read RNA (SMaHT UW Kinnex aligned via SMaHT-DAC pbmm2) via Isovar -> Topiary
   - run_id: smaht_pacbio_isovar_topiary_t0
     timepoints: [T0]
     sequencing: [PacBio]
-    genomics: SMaHT
+    data_source: SMaHT_DAC_truthset+SMaHT_UW_Kinnex
+    genomics: SMaHT-DAC
     orf_method: isovar
     epitope_method: topiary
     mhc_predictor: mhcflurry
@@ -103,11 +109,12 @@ tracks:
       only_novel_epitopes: true
       use_germline_vcf: false
 
-  # 7. LENS native report -> Topiary (--external-input; exercises real failure QC if schema diverges)
+  # 7. LENS native report (immunoNX) -> Topiary (--external-input; exercises real failure QC if schema diverges)
   - run_id: lens_ilmn_rescored_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
-    genomics: SMaHT
+    data_source: ENA_PRJNA1134786+CCLE_SRR8615617
+    genomics: immunoNX
     orf_method: lens
     epitope_method: topiary
     mhc_predictor: mhcflurry

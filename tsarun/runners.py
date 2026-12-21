@@ -256,13 +256,13 @@ def write_script_bundle(
         "",
         "## TSA Runs Emitted to `tsamerge`",
         "",
-        "| `run_id` | Timepoints | Sequencing | Genomics | ORF Method | Epitope Method | Format | Origin |",
-        "|---|---|---|---|---|---|---|---|",
+        "| `run_id` | Timepoints | Sequencing | Data Source | Genomics | ORF Method | Epitope Method | Format | Origin |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for run in plan.tsa_runs:
         dag_lines.append(
             f"| `{run.run_id}` | {'+'.join(run.timepoints) or '-'} | {'+'.join(run.sequencing) or '-'} "
-            f"| {run.genomics or '-'} | {run.orf_method or '-'} | {run.epitope_method or '-'} | `{run.format}` "
+            f"| {run.data_source or '-'} | {run.genomics or '-'} | {run.orf_method or '-'} | {run.epitope_method or '-'} | `{run.format}` "
             f"| {'precomputed' if run.precomputed else 'fresh'} |"
         )
     if plan.skipped:

@@ -26,6 +26,7 @@ matrix:
     - nf-core/oncoanalyser
   genomics:
     - magnetar
+    - smaht-dac
     - immunonx
     - nexus
     - nf-core/pacsomatic

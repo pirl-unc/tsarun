@@ -1,6 +1,6 @@
 # Upstream Pipeline Catalog
 
-`tsarun` catalogs **40** upstream cancer genomics, ORF/proteoform reconstruction, epitope selection, and end-to-end TSA/neoantigen pipelines across Nextflow, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
+`tsarun` catalogs **42** upstream cancer genomics, ORF/proteoform reconstruction, epitope selection, and end-to-end TSA/neoantigen pipelines across Nextflow, CWL, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
 
 Inspect or filter interactively via:
 
@@ -18,6 +18,8 @@ tsarun describe <pipeline_id>
 | Pipeline | Category | Stages | Engine | Sequencing | Hybrid | Multi-TP | Native Epitopes | `tsamerge` Format | Repo |
 |---|---|---|---|---|---|---|---|---|---|
 | `magnetar` | cancer_genomics | genomics | `runplz` | ILMN/PacBio/ONT | yes | yes | no | - | https://github.com/openvax/magnetar |
+| `smaht-dac` | cancer_genomics | genomics | `cwl` | ILMN/PacBio/ONT | yes | yes | no | - | https://github.com/smaht-dac/main-pipelines |
+| `smaht-dac-rna` | cancer_genomics | genomics | `cwl` | ILMN/PacBio | no | yes | no | - | https://github.com/smaht-dac/rnaseq-pipelines |
 | `openvax` | tsa_end_to_end | genomics, orf, epitope | `runplz` | ILMN/PacBio/ONT | yes | yes | yes | `vaxrank_csv` | https://github.com/openvax/openvax |
 | `nexus-sr` | cancer_genomics | genomics | `nextflow` | ILMN | no | no | no | - | https://github.com/pirl-unc/nexus |
 | `nexus-lr` | cancer_genomics | genomics | `nextflow` | PacBio/ONT | no | no | no | - | https://github.com/pirl-unc/nexus |
@@ -60,7 +62,8 @@ tsarun describe <pipeline_id>
 
 ## Cross-Wiring Rules
 
-- **Stage-1 Deduplication:** Any genomics pipeline (`magnetar`, `immunonx`, `nexus-sr`, `nexus-lr`, `nf-core/sarek`, `nf-core/pacsomatic`, `lrsomatic`, `wf-somatic-variation`, `hifi-somatic-wdl`, `nf-core/oncoanalyser`, `lens`) executes once per `(timepoints, sequencing)` slice and feeds all downstream Stage-2/3 consumers.
+- **Stage-1 Deduplication:** Any genomics pipeline (`magnetar`, `smaht-dac`, `smaht-dac-rna`, `immunonx`, `nexus-sr`, `nexus-lr`, `nf-core/sarek`, `nf-core/pacsomatic`, `lrsomatic`, `wf-somatic-variation`, `hifi-somatic-wdl`, `nf-core/oncoanalyser`, `lens`) executes once per `(timepoints, sequencing)` slice and feeds all downstream Stage-2/3 consumers.
+- **Data Sources vs Genomics Pipelines:** Tracks starting from a curated truthset or vendor VCF (`source_kind: truthset` / `vendor_calls`, e.g. `data_source: SMaHT_DAC_truthset`) can leave `genomics: ""` so `tsamerge` keeps benchmark truthsets distinct from executable Stage-1 pipelines like `SMaHT-DAC` (`cwltool`).
 - **Topiary Modes:** Topiary natively orchestrates `varcode` (DNA-only), `varcode+oncoref` (representative cancer-type RNA via `--cancer-type`), and `isovar` (patient RNA via `--bam`) in a single step, and also accepts external proteoform/epitope reports from `Exacto`, `LENS`, and `pVACtools` via `--external-input`.
 - **Native Epitope Bypass:** Self-contained pipelines (`lens`, `nextneopi`, `nf-core/oncoanalyser`, `pvactools`, `scanneo2`, `snaf`, `vaxrank`) run their own epitope tracks directly into `tsamerge` without forcing Topiary.
 - **Hybrid & Longitudinal Prep:** When combining short-read and long-read RNA BAMs or merging per-timepoint outputs from non-longitudinal callers across `T0+T1`, `tsarun` inserts explicit `samtools merge` / `bcftools concat` prep steps and companion RNA aligners (`nf-core/rnaseq`, `wf-transcriptomes`).

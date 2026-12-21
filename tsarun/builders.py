@@ -223,6 +223,91 @@ def build_stage1_command(
             required_binaries=("magnetar",),
         )
 
+    # --- NIH SMaHT DAC CWL Somatic/Mosaic Calling & Cross-Tech Consensus ---
+    if pid == "smaht-dac":
+        inputs_path = cfg_dir / f"{step_id}_smaht_dac_inputs.json"
+        has_short = "ILMN" in sequencing
+        has_long = bool(set(sequencing) & {"PacBio", "ONT"})
+        default_wf = (
+            "tier_filter_variants_SR_PB_ONT_v2.cwl"
+            if (has_short and has_long)
+            else ("longcallD.cwl" if has_long else "strelka2_region.cwl")
+        )
+        cwl_workflow = str(extra.get("cwl_workflow") or default_wf)
+        cwl_runner = str(extra.get("cwl_runner") or "cwltool")
+        cwl_inputs: dict[str, Any] = {
+            "sample_id": label,
+            "sequencing": list(sequencing),
+            "reference_fasta": {"class": "File", "path": case.genome_fasta or f"{case.genome}.fa"},
+            "tumor_dna_inputs": [
+                {"class": "File", "path": d.primary_path} for d in tumor_dna if d.primary_path
+            ],
+            "normal_dna_inputs": [
+                {"class": "File", "path": d.primary_path} for d in normal_dna if d.primary_path
+            ],
+            "output_prefix": label,
+        }
+        cmd = [cwl_runner]
+        if cwl_runner == "cwltool":
+            if profile == "singularity":
+                cmd.append("--singularity")
+            cmd.extend(["--outdir", str(step_out)])
+        else:
+            cmd.extend(["--outdir", str(step_out)])
+        cmd.extend([cwl_workflow, str(inputs_path)])
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={
+                "somatic_vcf": str(step_out / f"{label}.smaht_consensus.somatic.vcf.gz"),
+                "vep_vcf": str(step_out / f"{label}.smaht_consensus.vep.vcf.gz"),
+                "germline_vcf": str(step_out / f"{case.sample_id}_normal.germline.vcf.gz"),
+                "sv_vcf": str(step_out / f"{label}.smaht_consensus.sv.vcf.gz"),
+                "tumor_dna_bam": td0.bam if (td0 and td0.bam) else str(step_out / f"{label}.aligned.sorted.bam"),
+            },
+            generated_files={f"configs/{inputs_path.name}": json.dumps(cwl_inputs, indent=2) + "\n"},
+            required_binaries=(cwl_runner,),
+        )
+
+    # --- NIH SMaHT DAC CWL RNA-seq (Sentieon STAR + RSEM for ILMN, pbmm2 + Iso-Seq + Pigeon for PacBio Kinnex) ---
+    if pid == "smaht-dac-rna":
+        inputs_path = cfg_dir / f"{step_id}_smaht_dac_rna_inputs.json"
+        is_pb = "PacBio" in sequencing
+        default_wf = "pacbio_kinnex_isoseq_pigeon.cwl" if is_pb else "sentieon_STAR_sort.cwl"
+        cwl_workflow = str(extra.get("cwl_workflow") or default_wf)
+        cwl_runner = str(extra.get("cwl_runner") or "cwltool")
+        cwl_inputs = {
+            "sample_id": label,
+            "sequencing": list(sequencing),
+            "reference_fasta": {"class": "File", "path": case.genome_fasta or f"{case.genome}.fa"},
+            "annotation_gtf": {"class": "File", "path": case.annotation_gtf or f"{case.genome}.gtf"},
+            "tumor_rna_inputs": [
+                {"class": "File", "path": d.primary_path} for d in tumor_rna if d.primary_path
+            ],
+            "output_prefix": label,
+        }
+        cmd = [cwl_runner]
+        if cwl_runner == "cwltool" and profile == "singularity":
+            cmd.append("--singularity")
+        cmd.extend(["--outdir", str(step_out), cwl_workflow, str(inputs_path)])
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={
+                "tumor_rna_bam": str(
+                    step_out / (f"{label}.pbmm2_flnc.aligned.sorted.bam" if is_pb else f"{label}.star.aligned.sorted.bam")
+                ),
+                "expression_tsv": str(
+                    step_out / (f"{label}.pigeon_filtered.abundance.tsv" if is_pb else f"{label}.rsem.genes.results")
+                ),
+                "splice_tsv": str(
+                    step_out / (f"{label}.pigeon_classification.txt" if is_pb else f"{label}.SJ.out.tab")
+                ),
+            },
+            generated_files={f"configs/{inputs_path.name}": json.dumps(cwl_inputs, indent=2) + "\n"},
+            required_binaries=(cwl_runner,),
+        )
+
     # --- OpenVax front-door (Magnetar + Vaxrank/Isovar/Topiary) ---
     if pid == "openvax":
         manifest_path = cfg_dir / f"{step_id}_openvax.yaml"
@@ -1579,10 +1664,12 @@ def format_run_id(
     epitope_method: str,
     sequencing: Sequence[str],
     timepoints: Sequence[str],
+    data_source: str = "",
 ) -> str:
     """Build a short, readable, deterministic ``run_id`` compatible with ``tsamerge``."""
+    origin = genomics or data_source
     parts = [
-        genomics.replace("nf-core/", "").replace("/", "_"),
+        origin.replace("nf-core/", "").replace("/", "_").replace("+", "_"),
         orf_method.replace("+", "_"),
         epitope_method.replace("nf-core/", "").replace("/", "_"),
         format_plus(sequencing).replace("+", "_"),

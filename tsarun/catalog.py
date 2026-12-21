@@ -1,11 +1,12 @@
 """Curated catalog of upstream cancer genomics, ORF/proteoform, and TSA/neoantigen pipelines.
 
 Covers Nextflow (``nf-core``, ``LENS``/``RAFT``, ``pirl-unc/nexus``, ``nextNEOpi``,
-``EPI2ME Labs``, ``lrsomatic``), Snakemake (``ScanNeo2``, ``EGG``, ``varlociraptor``,
-``pTuneos``, ``pacbio_variants``), WDL (``immunoNX``, ``HiFi-somatic-WDL``),
-Docker/Singularity, and Python/``runplz`` stacks (``Magnetar``, ``OpenVax``, ``Exacto``,
-``moPepGen``, ``varcode``, ``varcode+oncoref``, ``Isovar``, ``Topiary``, ``Vaxrank``,
-``pVACtools``, ``SNAF``, ``MuPeXI``, ``NeoPredPipe``, ``NeoDisc``, ``NeoFox``, ``iPepGen``).
+``EPI2ME Labs``, ``lrsomatic``), CWL (NIH ``SMaHT-DAC`` somatic/mosaic calling & RNA-seq
+pipelines), Snakemake (``ScanNeo2``, ``EGG``, ``varlociraptor``, ``pTuneos``,
+``pacbio_variants``), WDL (``immunoNX``, ``HiFi-somatic-WDL``), Docker/Singularity,
+and Python/``runplz`` stacks (``Magnetar``, ``OpenVax``, ``Exacto``, ``moPepGen``,
+``varcode``, ``varcode+oncoref``, ``Isovar``, ``Topiary``, ``Vaxrank``, ``pVACtools``,
+``SNAF``, ``MuPeXI``, ``NeoPredPipe``, ``NeoDisc``, ``NeoFox``, ``iPepGen``).
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ class PipelineSpec:
     display_name: str
     category: str  # cancer_genomics, orf_proteoform, epitope_selection, tsa_end_to_end, immunogenicity
     stages: tuple[str, ...]  # subset of ("genomics", "orf", "epitope")
-    engine: str  # nextflow, snakemake, wdl, docker, python, runplz, raft
+    engine: str  # nextflow, snakemake, wdl, cwl, docker, python, runplz, raft
     repo_url: str
     supported_sequencing: tuple[str, ...]  # subset of ("ILMN", "PacBio", "ONT")
     supports_hybrid: bool = False
@@ -161,6 +162,56 @@ _CATALOG_LIST: tuple[PipelineSpec, ...] = (
         aliases=("openvax/magnetar",),
         summary="GPU-accelerated multi-modality cancer NGS pipeline (Illumina WES/WGS, PacBio HiFi, ONT, bulk/long/scRNA) on runplz.",
         notes="Uses Parabricks/bwa-mem2 + DeepSomatic + Manta/Severus + HiPhase + Sleuth QC; materializes VCFs, phased BAMs, fusions, and HLA for Isovar/Exacto/Topiary/Vaxrank/LENS.",
+    ),
+    PipelineSpec(
+        id="smaht-dac",
+        display_name="SMaHT-DAC",
+        category="cancer_genomics",
+        stages=("genomics",),
+        engine="cwl",
+        repo_url="https://github.com/smaht-dac/main-pipelines",
+        default_version="main",
+        container_image="smaht-dac-cwl-managed",
+        supported_sequencing=("ILMN", "PacBio", "ONT"),
+        supports_hybrid=True,
+        supports_multi_timepoint=True,
+        required_inputs=("tumor_dna",),
+        optional_inputs=("normal_dna", "tumor_rna"),
+        produced_artifacts=(
+            "somatic_vcf",
+            "germline_vcf",
+            "sv_vcf",
+            "vep_vcf",
+            "tumor_dna_bam",
+        ),
+        can_feed_topiary=True,
+        antigen_classes=("SNV", "INDEL", "SV"),
+        resources=ResourceSpec(cpus=16, memory_gb=64, disk_gb=250),
+        aliases=("smaht", "smaht_dac", "smaht-dac/main-pipelines", "smaht-dac/calling-pipelines"),
+        summary="NIH SMaHT Data Analysis Center CWL somatic/mosaic variant-calling and cross-technology consensus pipelines (Illumina, PacBio HiFi, ONT, and hybrid SR+PB+ONT).",
+        notes="Combines smaht-dac/alignment-pipelines (pbmm2, Sentieon/BWA-MEM), smaht-dac/calling-pipelines (Sentieon TNhaplotyper2, Strelka2, Manta, Delly, RUFUS, longcallD, Severus, Sniffles2, kanpig), and cross-tech consensus tiering (merge_callers_v2.cwl, minipileup-parallel_v2.cwl, tier_filter_variants_SR_PB_ONT_v2.cwl, vep-parallel.cwl); runs via cwltool, toil-cwl-runner, or Tibanna.",
+    ),
+    PipelineSpec(
+        id="smaht-dac-rna",
+        display_name="SMaHT-DAC-RNA",
+        category="cancer_genomics",
+        stages=("genomics",),
+        engine="cwl",
+        repo_url="https://github.com/smaht-dac/rnaseq-pipelines",
+        default_version="main",
+        container_image="smaht-dac-cwl-managed",
+        supported_sequencing=("ILMN", "PacBio"),
+        supports_hybrid=False,
+        supports_multi_timepoint=True,
+        required_inputs=("tumor_rna",),
+        optional_inputs=("normal_rna",),
+        produced_artifacts=("tumor_rna_bam", "expression_tsv", "splice_tsv"),
+        can_feed_topiary=True,
+        antigen_classes=("SPLICE", "CTA"),
+        resources=ResourceSpec(cpus=16, memory_gb=64, disk_gb=200),
+        aliases=("smaht_dac_rna", "smaht-rna", "smaht-dac/rnaseq-pipelines"),
+        summary="NIH SMaHT DAC CWL short-read (Sentieon STAR + RSEM + RNA-SeQC) and PacBio Kinnex long-read (FLNC + pbmm2 + Iso-Seq + Pigeon) RNA-seq pipelines.",
+        notes="Produces aligned tumor RNA BAMs, RSEM gene/isoform expression, and Pigeon-classified PacBio Kinnex full-length isoforms feeding Isovar, Exacto, Topiary, and ScanNeo2.",
     ),
     PipelineSpec(
         id="openvax",

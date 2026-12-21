@@ -326,12 +326,20 @@ def test_colo829_local_example_plans_and_schedules_cleanly(tmp_path: Path) -> No
     assert len(plan.tsa_runs) == 17
     assert sum(1 for r in plan.tsa_runs if r.precomputed) == 10
     assert sum(1 for r in plan.tsa_runs if not r.precomputed) == 7
+    by_rid = {r.run_id: r for r in plan.tsa_runs}
+    assert by_rid["smaht_ilmn_varcode_topiary_t0"].data_source == "SMaHT_DAC_truthset"
+    assert by_rid["smaht_ilmn_varcode_topiary_t0"].genomics == ""
+    assert by_rid["smaht_pacbio_isovar_topiary_t0"].data_source == "SMaHT_DAC_truthset+SMaHT_UW_Kinnex"
+    assert by_rid["smaht_pacbio_isovar_topiary_t0"].genomics == "SMaHT-DAC"
+    assert by_rid["lens_ilmn_rescored_topiary_t0"].genomics == "immunoNX"
 
     # Also verify hybrid ILMN+PacBio track automatically inserts samtools merge prep step
+    # and combines data_sources across truthset + CCLE ILMN + SMaHT UW Kinnex!
     hyb_exp = ExperimentSpec(
         tracks=(
             TrackSpec(
-                genomics="SMaHT",
+                data_source="",
+                genomics="",
                 orf_method="isovar",
                 epitope_method="topiary",
                 sequencing=("ILMN", "PacBio"),
@@ -342,6 +350,8 @@ def test_colo829_local_example_plans_and_schedules_cleanly(tmp_path: Path) -> No
     )
     hyb_plan = plan_experiment(case, hyb_exp, out_dir=tmp_path)
     assert any(s.pipeline_id == "samtools-merge" for s in hyb_plan.steps)
+    assert hyb_plan.tsa_runs[0].data_source == "SMaHT_DAC_truthset+CCLE_SRR8615617+SMaHT_UW_Kinnex"
+    assert hyb_plan.tsa_runs[0].genomics == ""
     # Schedule & bundle emit cleanly
     summary = write_script_bundle(plan, out_dir=tmp_path, case=case, target="local", max_parallel=3)
     assert Path(summary.compute_plan_md).is_file()

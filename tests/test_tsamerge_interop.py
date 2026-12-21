@@ -43,10 +43,19 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
                     "artifacts": [
                         {
                             "genomics_pipeline": "Magnetar",
+                            "data_source": "SMaHT_WGS+SMaHT_UW_Kinnex",
+                            "source_kind": "pipeline_output",
                             "sequencing": ["ILMN", "PacBio"],
                             "somatic_vcf": "/data/t0.vcf.gz",
                             "tumor_rna_bam": "/data/t0_hybrid.bam",
-                        }
+                        },
+                        {
+                            "genomics_pipeline": "",
+                            "data_source": "SMaHT_DAC_truthset",
+                            "source_kind": "truthset",
+                            "sequencing": ["ILMN"],
+                            "somatic_vcf": "/data/t0_truthset.vcf.gz",
+                        },
                     ]
                 },
                 "T1": {
@@ -65,6 +74,7 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     exp = ExperimentSpec(
         name="interop",
         tracks=(
+            TrackSpec(run_id="truth_ilmn_varcode_t0", data_source="SMaHT_DAC_truthset", genomics="", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",)),
             TrackSpec(run_id="mag_hyb_varcode_t0", genomics="magnetar", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN", "PacBio"), timepoints=("T0",)),
             TrackSpec(run_id="mag_hyb_oncoref_t0", genomics="magnetar", orf_method="varcode+oncoref", epitope_method="topiary", sequencing=("ILMN", "PacBio"), timepoints=("T0",)),
             TrackSpec(run_id="mag_hyb_isovar_t0", genomics="magnetar", orf_method="isovar", epitope_method="topiary", sequencing=("ILMN", "PacBio"), timepoints=("T0",)),
@@ -79,20 +89,25 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     manifest_json = json.loads(Path(summary.runs_json).read_text(encoding="utf-8"))
     assert manifest_json["sample_id"] == "PT_INTEROP"
     assert [r["run_id"] for r in manifest_json["runs"]] == [
+        "truth_ilmn_varcode_t0",
         "mag_hyb_varcode_t0",
         "mag_hyb_oncoref_t0",
         "mag_hyb_isovar_t0",
         "mag_hyb_exacto_t1",
     ]
+    assert manifest_json["runs"][0]["data_source"] == "SMaHT_DAC_truthset"
+    assert manifest_json["runs"][0]["genomics"] == ""
     with Path(summary.runs_tsv).open("r", encoding="utf-8") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         assert tuple(reader.fieldnames or ()) == TSAMERGE_MANIFEST_FIELDS
         tsv_rows = list(reader)
-    assert len(tsv_rows) == 4
-    assert tsv_rows[1]["cancer_type"] == "SKCM"
-    assert tsv_rows[1]["expression_source"] == "oncoref:SKCM"
-    assert tsv_rows[3]["sequencing"] == "ILMN+PacBio"
-    assert tsv_rows[3]["timepoints"] == "T1"
+    assert len(tsv_rows) == 5
+    assert tsv_rows[0]["data_source"] == "SMaHT_DAC_truthset"
+    assert tsv_rows[0]["genomics"] == ""
+    assert tsv_rows[2]["cancer_type"] == "SKCM"
+    assert tsv_rows[2]["expression_source"] == "oncoref:SKCM"
+    assert tsv_rows[4]["sequencing"] == "ILMN+PacBio"
+    assert tsv_rows[4]["timepoints"] == "T1"
 
     # Populate synthetic materialized outputs matching the planned paths and verify live tsamerge ingestion
     # when sibling tsamerge checkout (or installed tsamerge) is available.
@@ -108,15 +123,16 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     for run in plan.tsa_runs:
         fpath = Path(run.file)
         if run.format == "topiary_fragments":
-            _write_topiary_fragment_tsv(fpath, gene="BRAF", seq="IGDFGLATEKSRWSGSHQ", orf_mode=run.orf_method)
+            gene, seq = ("NRAS", "TAGQEEYSAMRDQYMRTG") if run.run_id == "truth_ilmn_varcode_t0" else ("BRAF", "IGDFGLATEKSRWSGSHQ")
+            _write_topiary_fragment_tsv(fpath, gene=gene, seq=seq, orf_mode=run.orf_method)
         elif run.format == "exacto_tsv":
             _write_exacto_tsv(fpath, gene="TP53", seq="MCNSSCMGGMNRRPILTI")
 
     recs_json, runs_json = load_runs_manifest(summary.runs_json)
     recs_tsv, runs_tsv = load_runs_manifest(summary.runs_tsv)
-    assert len(runs_json) == 4
-    assert len(runs_tsv) == 4
-    assert len(recs_json) == 4
+    assert len(runs_json) == 5
+    assert len(runs_tsv) == 5
+    assert len(recs_json) == 5
     assert [r.run_id for r in runs_json] == [r.run_id for r in runs_tsv]
 
     merged = merge_sources(recs_json, sample_id="PT_INTEROP", runs=runs_json)
@@ -124,3 +140,7 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     assert len(iso_t0_rna.proteins) == 1
     iso_t1 = merged.isolate_runs(timepoints=["T1"], orf_methods=["Exacto"])
     assert len(iso_t1.proteins) == 1
+    iso_truth = merged.isolate_runs(data_sources=["SMaHT_DAC_truthset"])
+    assert [p.genes for p in iso_truth.proteins] == [("NRAS",)]
+    cmp_rep = merged.compare_runs()
+    assert "SMaHT_DAC_truthset" in cmp_rep.by_data_source

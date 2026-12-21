@@ -55,6 +55,8 @@ _CORE_BINARIES: tuple[str, ...] = (
     "singularity",
     "apptainer",
     "miniwdl",
+    "cwltool",
+    "toil-cwl-runner",
     "raft",
     "nexus",
     "exacto",

@@ -7,7 +7,7 @@
 ```mermaid
 flowchart LR
     A["Case YAML\n(T0, T1, T0+T1 × ILMN, PacBio, ONT)"] --> B["tsarun planner\n(dedup + modality checks + audit log)"]
-    B --> S1["Stage 1: Cancer Genomics\nMagnetar · immunoNX · Nexus · nf-core/sarek\nnf-core/pacsomatic · lrsomatic · EPI2ME · HiFi-WDL · varlociraptor"]
+    B --> S1["Stage 1: Cancer Genomics\nMagnetar · SMaHT-DAC (CWL) · immunoNX · Nexus · nf-core/sarek\nnf-core/pacsomatic · lrsomatic · EPI2ME · HiFi-WDL · varlociraptor"]
     B --> E2E["End-to-End Native TSA\nLENS (RAFT) · nextNEOpi · nf-core/oncoanalyser\nnf-neoant · NeoDisc · pTuneos · EGG · OpenVax"]
     S1 --> S2["Stage 2: ORF / Proteoforms\nvarcode · varcode+oncoref · Isovar · Exacto · moPepGen · iPepGen"]
     S2 --> S3["Stage 3: Epitope Selection\nTopiary · Vaxrank · pVACtools · nf-core/epitopeprediction · ScanNeo2 · SNAF · MuPeXI"]
@@ -18,8 +18,9 @@ flowchart LR
 
 ## Key Capabilities
 
-1. **Curated Catalog of 40 Real Upstream Pipelines (`tsarun catalog`):**
+1. **Curated Catalog of 42 Real Upstream Pipelines (`tsarun catalog`):**
    - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/epitopeprediction`, `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+   - **CWL:** NIH **SMaHT DAC** (`smaht-dac` from `smaht-dac/main-pipelines` / `calling-pipelines` for ILMN, PacBio HiFi, ONT, and cross-technology hybrid consensus tiering; `smaht-dac-rna` from `smaht-dac/rnaseq-pipelines` for Sentieon STAR/RSEM and PacBio Kinnex `pbmm2`/Iso-Seq/Pigeon).
    - **RAFT / Nextflow:** `LENS` (defaults to `immunoNX` genomics and runs its own native ORF + epitope table without requiring Topiary).
    - **Snakemake:** `ScanNeo2`, `snakemake-workflows/dna-seq-varlociraptor` (native multi-timepoint tumor/normal/relapse), `snakemake-workflows/dna-seq-neoantigen-prediction`, `WestGermanGenomeCenter/pacbio_variants`, `pTuneos`, `EGG` (`epitope_generation_gateway`).
    - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `PacificBiosciences/HiFi-somatic-WDL`.
@@ -31,8 +32,9 @@ flowchart LR
    - First-class handling of `ILMN`, `PacBio`, `ONT`, `ILMN+PacBio`, `ILMN+ONT`, and longitudinal `T0`, `T1`, `T0+T1`.
    - Automatically inserts `samtools merge` for hybrid/joint RNA BAMs, `bcftools concat` for joint multi-timepoint VCFs, and companion RNA aligners (`nf-core/rnaseq`, `wf-transcriptomes`) when pairing DNA-only somatic pipelines with `Isovar` or `Exacto`.
    - Explicitly logs every pruned/incompatible combination in `plan.json` and `dag.md` — never silently dropping requested tracks.
-4. **Native `tsamerge` Integration & Safe Execution Backends:**
-   - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
+4. **Native `tsamerge` Integration, `data_source` Provenance & Safe Execution Backends:**
+   - Separates curated data/truthset/vendor origins (`data_source`: `SMaHT_DAC_truthset`, `SEQC2`, `CCLE_SRR8615617`, `SMaHT_UW_Kinnex`, `Tempus`, plus `source_kind`) from executable Stage-1 `genomics` pipelines (`SMaHT-DAC`, `Magnetar`, `immunoNX`, `Nexus`, `nextNEOpi`), and includes `PatientCase.from_pirl_benchmarks_sample()` for `gs://pirl-omics-benchmarks` `sample.json` catalogs.
+   - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `data_source`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
    - Defaults to safe **script bundle emission** (`--backend script`): writes `plan.json`, `dag.md` (with Mermaid diagram), per-pipeline samplesheets/configs under `configs/`, executable per-step scripts under `scripts/`, `run_all.sh`, and a ready-to-dispatch `runplz_app.py` (for Slurm, GCP, AWS, Modal, Brev, Colab, SSH, or local Docker).
    - Supports `--backend local` (topological subprocess execution with output-materialization resume) and `--backend runplz` (cloud/HPC dispatch).
 

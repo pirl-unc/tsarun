@@ -70,6 +70,8 @@ _DEFAULT_STEP_DURATION_S: dict[str, float] = {
     "neopredpipe": 300.0,
     "neofox": 300.0,
     "magnetar": 3420.0,
+    "smaht-dac": 7200.0,
+    "smaht-dac-rna": 3600.0,
     "openvax": 3600.0,
     "nexus-sr": 7200.0,
     "nexus-lr": 7200.0,

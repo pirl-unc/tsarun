@@ -168,3 +168,113 @@ def test_missing_cancer_type_prunes_varcode_oncoref_explicitly(tmp_path: Path) -
     assert len(plan.skipped) == 1
     assert plan.skipped[0].orf_method == "varcode+oncoref"
     assert "cancer_type" in plan.skipped[0].reason
+
+
+def test_smaht_dac_cwl_truthset_data_source_and_pirl_benchmarks_loader(tmp_path: Path) -> None:
+    # 1. Stage-1 SMaHT-DAC CWL across hybrid ILMN+PacBio + auto-inserted smaht-dac-rna for unaligned PacBio RNA
+    case_cwl = PatientCase.from_dict(
+        {
+            "sample_id": "COLO_CWL",
+            "cancer_type": "SKCM",
+            "genome_fasta": "/ref/GRCh38.fa",
+            "annotation_gtf": "/ref/gencode.gtf",
+            "hla_alleles": ["HLA-A*01:01"],
+            "normal_datasets": [
+                {"sequencing": "ILMN", "role": "normal_dna", "data_source": "SMaHT_WGS", "bam": "/data/norm_ilmn.bam"},
+                {"sequencing": "PacBio", "role": "normal_dna", "data_source": "SMaHT_WGS", "bam": "/data/norm_pb.bam"},
+            ],
+            "timepoints": {
+                "T0": {
+                    "datasets": [
+                        {"sequencing": "ILMN", "role": "tumor_dna", "data_source": "SMaHT_WGS", "bam": "/data/tum_ilmn.bam"},
+                        {"sequencing": "PacBio", "role": "tumor_dna", "data_source": "SMaHT_WGS", "bam": "/data/tum_pb.bam"},
+                        {"sequencing": "PacBio", "role": "tumor_rna", "assay": "Kinnex", "data_source": "SMaHT_UW_Kinnex", "reads_1": "/data/kinnex_flnc.fastq.gz"},
+                    ]
+                }
+            },
+        }
+    )
+    exp_cwl = ExperimentSpec(
+        tracks=(
+            TrackSpec(genomics="smaht-dac", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN", "PacBio"), timepoints=("T0",)),
+            TrackSpec(genomics="smaht-dac", orf_method="isovar", epitope_method="topiary", sequencing=("PacBio",), timepoints=("T0",)),
+        ),
+        run_tsamerge=False,
+    )
+    plan_cwl = plan_experiment(case_cwl, exp_cwl, out_dir=tmp_path / "cwl")
+    s1_hyb = [s for s in plan_cwl.steps if s.pipeline_id == "smaht-dac" and s.sequencing == ("ILMN", "PacBio")]
+    assert len(s1_hyb) == 1
+    assert s1_hyb[0].engine == "cwl"
+    assert "cwltool" in s1_hyb[0].required_binaries
+    assert "tier_filter_variants_SR_PB_ONT_v2.cwl" in s1_hyb[0].command
+    assert any(k.endswith("_smaht_dac_inputs.json") for k in s1_hyb[0].generated_files)
+
+    # Unaligned PacBio Kinnex RNA auto-inserts smaht-dac-rna CWL!
+    s1_rna = [s for s in plan_cwl.steps if s.pipeline_id == "smaht-dac-rna"]
+    assert len(s1_rna) == 1
+    assert "pacbio_kinnex_isoseq_pigeon.cwl" in s1_rna[0].command
+
+    # 2. Truthset-only track separates data_source from genomics (genomics stays "")
+    case_truth = PatientCase.from_dict(
+        {
+            "sample_id": "COLO_TRUTH",
+            "cancer_type": "SKCM",
+            "hla_alleles": ["HLA-A*01:01"],
+            "timepoints": {
+                "T0": {
+                    "artifacts": [
+                        {
+                            "data_source": "SMaHT_DAC_truthset",
+                            "source_kind": "truthset",
+                            "genomics_pipeline": "",
+                            "sequencing": ["ILMN"],
+                            "somatic_vcf": "/truth/COLO829_somatic_pass.vep.vcf",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+    exp_truth = ExperimentSpec(
+        tracks=(
+            TrackSpec(
+                data_source="SMaHT_DAC_truthset",
+                genomics="",
+                orf_method="varcode",
+                epitope_method="topiary",
+                sequencing=("ILMN",),
+                timepoints=("T0",),
+            ),
+        ),
+        run_tsamerge=False,
+    )
+    plan_truth = plan_experiment(case_truth, exp_truth, out_dir=tmp_path / "truth")
+    assert len(plan_truth.tsa_runs) == 1
+    run_t = plan_truth.tsa_runs[0]
+    assert run_t.data_source == "SMaHT_DAC_truthset"
+    assert run_t.genomics == ""
+    assert run_t.metadata["source_kind"] == "truthset"
+
+    # 3. PatientCase.from_pirl_benchmarks_sample() parses sample.json + companion manifest.tsv
+    bench_dir = tmp_path / "pirl_bench" / "COLO829"
+    bench_dir.mkdir(parents=True)
+    (bench_dir / "sample.json").write_text(
+        '{"sample_id": "COLO829", "reference_build": "GRCh38", '
+        '"disease": "Cutaneous malignant melanoma", '
+        '"hla_class_i": {"germline_all": ["HLA-A*01:01", "HLA-B*15:01"], "tumor_active": ["HLA-A*01:01"]}}',
+        encoding="utf-8",
+    )
+    (bench_dir / "manifest.tsv").write_text(
+        "uri\n"
+        "gs://pirl-omics-benchmarks/samples/COLO829/aligned/GRCh38/rna/tumor_ilmn_star/SRR8615617.cram\n"
+        "gs://pirl-omics-benchmarks/samples/COLO829/aligned/GRCh38/rna/tumor_pacbio_kinnex/flnc.bam\n"
+        "gs://pirl-omics-benchmarks/samples/COLO829/variants/GRCh38/somatic_snv_indel/COLO829_somatic_pass.vep.vcf\n",
+        encoding="utf-8",
+    )
+    bench_case = PatientCase.from_pirl_benchmarks_sample(bench_dir / "sample.json", hla_mode="tumor_active")
+    assert bench_case.sample_id == "COLO829"
+    assert bench_case.cancer_type == "SKCM"
+    assert bench_case.hla_alleles == ("HLA-A*01:01",)
+    assert bench_case.available_sequencing_for(("T0",)) == ("ILMN", "PacBio")
+    art = bench_case.find_materialized_artifacts(("T0",), ("ILMN",), data_source="pirl_omics_benchmarks")
+    assert art is not None and art.somatic_vcf.endswith("COLO829_somatic_pass.vep.vcf")

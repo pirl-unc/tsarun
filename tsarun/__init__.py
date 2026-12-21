@@ -68,6 +68,7 @@ from .schedule import (
     format_short_schedule_banner,
 )
 from .schema import (
+    VALID_SOURCE_KINDS,
     ExperimentSpec,
     MaterializedArtifacts,
     PatientCase,
@@ -77,6 +78,7 @@ from .schema import (
     TrackSpec,
     classify_sequencing_modality,
     format_plus,
+    normalize_data_source,
     normalize_sequencing,
     normalize_timepoints,
 )
@@ -112,6 +114,7 @@ __all__ = [
     "TSAMERGE_MANIFEST_FIELDS",
     "TimepointData",
     "TrackSpec",
+    "VALID_SOURCE_KINDS",
     "WaveSummary",
     "audit_artifact",
     "build_canonical_csq_prep_step",
@@ -134,6 +137,7 @@ __all__ = [
     "format_short_schedule_banner",
     "get_pipeline",
     "list_pipelines",
+    "normalize_data_source",
     "normalize_sequencing",
     "normalize_timepoints",
     "plan_experiment",
