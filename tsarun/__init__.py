@@ -1,9 +1,10 @@
-"""tsarun: Meta-orchestrator and upstream pipeline catalog feeding tsamerge."""
+"""tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .builders import (
     BuiltCommand,
+    build_canonical_csq_prep_step,
     build_merge_bam_step,
     build_merge_vcf_step,
     build_stage1_command,
@@ -21,6 +22,7 @@ from .catalog import (
     resolve_pipeline_for_sequencing,
     resolve_pipeline_id,
 )
+from .monitor import RunMonitor, render_dashboard_html, serve_dashboard
 from .planner import (
     TSAMERGE_MANIFEST_FIELDS,
     ExecutionPlan,
@@ -29,6 +31,25 @@ from .planner import (
     SkippedPlanItem,
     plan_experiment,
 )
+from .preflight import (
+    CheckItem,
+    PreflightReport,
+    check_local_input_file,
+    run_doctor,
+    run_preflight,
+)
+from .prep import filter_canonical_csq
+from .report import (
+    ArtifactQC,
+    FailureDiagnosis,
+    RunReport,
+    audit_artifact,
+    build_run_report,
+    diagnose_failure,
+    render_report_html,
+    render_report_markdown,
+    write_run_report,
+)
 from .runners import (
     ExecutionSummary,
     StepReceipt,
@@ -36,10 +57,21 @@ from .runners import (
     execute_runplz,
     write_script_bundle,
 )
+from .schedule import (
+    COMPUTE_TARGETS,
+    BudgetSummary,
+    ComputeSchedule,
+    ComputeTarget,
+    ScheduledStep,
+    WaveSummary,
+    build_compute_schedule,
+    format_short_schedule_banner,
+)
 from .schema import (
     ExperimentSpec,
     MaterializedArtifacts,
     PatientCase,
+    PrecomputedTSARun,
     SequencingDataset,
     TimepointData,
     TrackSpec,
@@ -51,40 +83,68 @@ from .schema import (
 
 __all__ = [
     "__version__",
+    "ArtifactQC",
+    "BudgetSummary",
     "BuiltCommand",
+    "COMPUTE_TARGETS",
+    "CheckItem",
+    "ComputeSchedule",
+    "ComputeTarget",
     "ExecutionPlan",
     "ExecutionSummary",
     "ExperimentSpec",
+    "FailureDiagnosis",
     "MaterializedArtifacts",
     "PIPELINE_CATALOG",
     "PatientCase",
     "PipelineSpec",
     "PlannedStep",
     "PlannedTSARun",
+    "PrecomputedTSARun",
+    "PreflightReport",
     "ResourceSpec",
+    "RunMonitor",
+    "RunReport",
+    "ScheduledStep",
     "SequencingDataset",
     "SkippedPlanItem",
     "StepReceipt",
     "TSAMERGE_MANIFEST_FIELDS",
     "TimepointData",
     "TrackSpec",
+    "WaveSummary",
+    "audit_artifact",
+    "build_canonical_csq_prep_step",
+    "build_compute_schedule",
     "build_merge_bam_step",
     "build_merge_vcf_step",
+    "build_run_report",
     "build_stage1_command",
     "build_stage2_orf_command",
     "build_stage3_epitope_command",
     "build_tsamerge_command",
+    "check_local_input_file",
     "classify_sequencing_modality",
+    "diagnose_failure",
     "execute_local",
     "execute_runplz",
+    "filter_canonical_csq",
     "format_plus",
     "format_run_id",
+    "format_short_schedule_banner",
     "get_pipeline",
     "list_pipelines",
     "normalize_sequencing",
     "normalize_timepoints",
     "plan_experiment",
+    "render_dashboard_html",
+    "render_report_html",
+    "render_report_markdown",
     "resolve_pipeline_for_sequencing",
     "resolve_pipeline_id",
+    "run_doctor",
+    "run_preflight",
+    "serve_dashboard",
+    "write_run_report",
     "write_script_bundle",
 ]

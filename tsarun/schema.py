@@ -1,4 +1,4 @@
-"""Patient case, longitudinal sequencing, artifact, and experiment manifest schemas for ``tsarun``.
+"""Patient case, longitudinal sequencing, artifact, precomputed TSA, and experiment schemas for ``tsarun``.
 
 All canonical normalizers (``normalize_timepoints``, ``normalize_sequencing``,
 ``classify_sequencing_modality``) intentionally match ``tsamerge.runs`` so that
@@ -30,6 +30,7 @@ _SEQ_ALIASES: dict[str, str] = {
     "hifi": "PacBio",
     "pacbio_hifi": "PacBio",
     "pacbio-hifi": "PacBio",
+    "kinnex": "PacBio",
     "ont": "ONT",
     "nanopore": "ONT",
     "oxford_nanopore": "ONT",
@@ -141,14 +142,38 @@ def _normalize_alleles(raw: str | Iterable[str] | None) -> tuple[str, ...]:
         return ()
     items: list[str] = []
     if isinstance(raw, str):
-        items.extend(tok.strip() for tok in re.split(r"[,;]+", raw) if tok.strip())
+        items.extend(tok.strip() for tok in re.split(r"[,;\s]+", raw) if tok.strip())
     else:
         for entry in raw:
             if entry is not None:
-                for tok in re.split(r"[,;]+", str(entry)):
+                for tok in re.split(r"[,;\s]+", str(entry)):
                     if tok.strip():
                         items.append(tok.strip())
     return tuple(dict.fromkeys(items))
+
+
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        return tuple(tok.strip() for tok in raw.split(",") if tok.strip())
+    return tuple(str(x).strip() for x in raw if str(x).strip())
+
+
+def _int_tuple(raw: Any) -> tuple[int, ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, int):
+        return (raw,)
+    if isinstance(raw, str):
+        return tuple(int(tok.strip()) for tok in re.split(r"[,\s]+", raw) if tok.strip())
+    return tuple(int(x) for x in raw)
+
+
+def _optional_float(raw: Any) -> float | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    return float(raw)
 
 
 def load_yaml_or_json(path: str | Path) -> dict[str, Any]:
@@ -240,21 +265,32 @@ class MaterializedArtifacts:
     somatic_vcf: str = ""
     germline_vcf: str = ""
     sv_vcf: str = ""
+    sv_vcfs: tuple[str, ...] = ()
     tumor_rna_bam: str = ""
     normal_rna_bam: str = ""
     tumor_dna_bam: str = ""
     normal_dna_bam: str = ""
+    cram_reference: str = ""
     fusions_tsv: str = ""
     splice_tsv: str = ""
     expression_tsv: str = ""
     hla_file: str = ""
     hla_alleles: tuple[str, ...] = ()
     vep_vcf: str = ""
+    lens_report: str = ""
+    exacto_tsv: str = ""
+    pvacseq_tsv: str = ""
     metadata: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "sequencing", normalize_sequencing(self.sequencing))
         object.__setattr__(self, "hla_alleles", _normalize_alleles(self.hla_alleles))
+        svs = list(self.sv_vcfs)
+        if self.sv_vcf and self.sv_vcf not in svs:
+            svs.insert(0, self.sv_vcf)
+        object.__setattr__(self, "sv_vcfs", tuple(svs))
+        if svs and not self.sv_vcf:
+            object.__setattr__(self, "sv_vcf", svs[0])
 
     def as_artifact_map(self) -> dict[str, str]:
         mapping: dict[str, str] = {}
@@ -266,15 +302,21 @@ class MaterializedArtifacts:
             "normal_rna_bam",
             "tumor_dna_bam",
             "normal_dna_bam",
+            "cram_reference",
             "fusions_tsv",
             "splice_tsv",
             "expression_tsv",
             "hla_file",
             "vep_vcf",
+            "lens_report",
+            "exacto_tsv",
+            "pvacseq_tsv",
         ):
             val = getattr(self, key)
             if val:
                 mapping[key] = val
+        if self.sv_vcfs:
+            mapping["sv_vcfs"] = ";".join(self.sv_vcfs)
         return mapping
 
     @classmethod
@@ -286,16 +328,21 @@ class MaterializedArtifacts:
             somatic_vcf=str(data.get("somatic_vcf") or ""),
             germline_vcf=str(data.get("germline_vcf") or ""),
             sv_vcf=str(data.get("sv_vcf") or ""),
+            sv_vcfs=_str_tuple(data.get("sv_vcfs")),
             tumor_rna_bam=str(data.get("tumor_rna_bam") or data.get("rna_bam") or ""),
             normal_rna_bam=str(data.get("normal_rna_bam") or ""),
             tumor_dna_bam=str(data.get("tumor_dna_bam") or ""),
             normal_dna_bam=str(data.get("normal_dna_bam") or ""),
+            cram_reference=str(data.get("cram_reference") or ""),
             fusions_tsv=str(data.get("fusions_tsv") or data.get("fusions") or ""),
             splice_tsv=str(data.get("splice_tsv") or ""),
             expression_tsv=str(data.get("expression_tsv") or ""),
             hla_file=str(data.get("hla_file") or ""),
             hla_alleles=_normalize_alleles(data.get("hla_alleles")),
             vep_vcf=str(data.get("vep_vcf") or ""),
+            lens_report=str(data.get("lens_report") or ""),
+            exacto_tsv=str(data.get("exacto_tsv") or ""),
+            pvacseq_tsv=str(data.get("pvacseq_tsv") or ""),
             metadata={str(k): str(v) for k, v in meta.items()} if isinstance(meta, Mapping) else {},
         )
 
@@ -306,8 +353,89 @@ class MaterializedArtifacts:
         if self.sequencing:
             out["sequencing"] = list(self.sequencing)
         out.update(self.as_artifact_map())
+        if self.sv_vcfs:
+            out["sv_vcfs"] = list(self.sv_vcfs)
         if self.hla_alleles:
             out["hla_alleles"] = list(self.hla_alleles)
+        if self.metadata:
+            out["metadata"] = dict(self.metadata)
+        return out
+
+
+@dataclass(frozen=True)
+class PrecomputedTSARun:
+    """An already-materialized external TSA pipeline output imported directly into the run plan & ``tsamerge``."""
+
+    run_id: str
+    format: str
+    file: str
+    timepoints: tuple[str, ...] = ("T0",)
+    sequencing: tuple[str, ...] = ()
+    genomics: str = ""
+    orf_method: str = ""
+    epitope_method: str = ""
+    metadata_file: str = ""
+    cancer_type: str = ""
+    expression_source: str = ""
+    min_rna_depth: float | None = None
+    min_rna_vaf: float | None = None
+    include_unfiltered: bool | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "timepoints", normalize_timepoints(self.timepoints) or ("T0",))
+        object.__setattr__(self, "sequencing", normalize_sequencing(self.sequencing))
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrecomputedTSARun:
+        run_id = str(data.get("run_id") or "").strip()
+        fmt = str(data.get("format") or "").strip()
+        fpath = str(data.get("file") or "").strip()
+        if not run_id or not fmt or not fpath:
+            raise ValueError("PrecomputedTSARun requires non-empty 'run_id', 'format', and 'file'")
+        meta = data.get("metadata")
+        inc_raw = data.get("include_unfiltered")
+        return cls(
+            run_id=run_id,
+            format=fmt,
+            file=fpath,
+            timepoints=normalize_timepoints(data.get("timepoints") or data.get("timepoint") or ("T0",)),
+            sequencing=normalize_sequencing(data.get("sequencing")),
+            genomics=str(data.get("genomics") or ""),
+            orf_method=str(data.get("orf_method") or ""),
+            epitope_method=str(data.get("epitope_method") or ""),
+            metadata_file=str(data.get("metadata_file") or ""),
+            cancer_type=str(data.get("cancer_type") or ""),
+            expression_source=str(data.get("expression_source") or ""),
+            min_rna_depth=_optional_float(data.get("min_rna_depth")),
+            min_rna_vaf=_optional_float(data.get("min_rna_vaf")),
+            include_unfiltered=bool(inc_raw) if inc_raw is not None else None,
+            metadata={str(k): str(v) for k, v in meta.items()} if isinstance(meta, Mapping) else {},
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "run_id": self.run_id,
+            "format": self.format,
+            "file": self.file,
+            "timepoints": list(self.timepoints),
+            "sequencing": list(self.sequencing),
+            "genomics": self.genomics,
+            "orf_method": self.orf_method,
+            "epitope_method": self.epitope_method,
+        }
+        if self.metadata_file:
+            out["metadata_file"] = self.metadata_file
+        if self.cancer_type:
+            out["cancer_type"] = self.cancer_type
+        if self.expression_source:
+            out["expression_source"] = self.expression_source
+        if self.min_rna_depth is not None:
+            out["min_rna_depth"] = self.min_rna_depth
+        if self.min_rna_vaf is not None:
+            out["min_rna_vaf"] = self.min_rna_vaf
+        if self.include_unfiltered is not None:
+            out["include_unfiltered"] = self.include_unfiltered
         if self.metadata:
             out["metadata"] = dict(self.metadata)
         return out
@@ -377,15 +505,25 @@ class PatientCase:
     genome: str = "GRCh38"
     genome_fasta: str = ""
     annotation_gtf: str = ""
+    cram_reference: str = ""
     ensembl_release: int = 115
+    ensembl_releases: tuple[int, ...] = ()
     hla_alleles: tuple[str, ...] = ()
+    germline_vcf: str = ""
+    germline_sv_vcf: str = ""
+    germline_cache_fasta: str = ""
+    netmhcpan_bin: str = ""
+    score_cache: str = ""
     normal_datasets: tuple[SequencingDataset, ...] = ()
     timepoints: dict[str, TimepointData] = field(default_factory=dict)
     joint_artifacts: dict[tuple[str, ...], tuple[MaterializedArtifacts, ...]] = field(default_factory=dict)
+    precomputed_tsa: tuple[PrecomputedTSARun, ...] = ()
     metadata: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "hla_alleles", _normalize_alleles(self.hla_alleles))
+        if not self.ensembl_releases:
+            object.__setattr__(self, "ensembl_releases", (self.ensembl_release,))
 
     def sorted_timepoints(self) -> tuple[str, ...]:
         return normalize_timepoints(self.timepoints.keys())
@@ -439,7 +577,52 @@ class PatientCase:
             if want_gen and art.genomics_pipeline and art.genomics_pipeline.lower() != want_gen:
                 continue
             return art
+        # Fallback: match artifact with empty sequencing or subset sequencing when genomics matches
+        if want_gen:
+            for art in candidates:
+                if art.genomics_pipeline and art.genomics_pipeline.lower() == want_gen and (
+                    not art.sequencing or set(art.sequencing) <= set(seq)
+                ):
+                    return art
         return None
+
+    def all_referenced_input_paths(self) -> list[tuple[str, str]]:
+        """Return ``(label, path)`` pairs for all declared input files (for preflight QC)."""
+        refs: list[tuple[str, str]] = []
+        for label, val in (
+            ("genome_fasta", self.genome_fasta),
+            ("annotation_gtf", self.annotation_gtf),
+            ("cram_reference", self.cram_reference),
+            ("germline_vcf", self.germline_vcf),
+            ("germline_sv_vcf", self.germline_sv_vcf),
+            ("germline_cache_fasta", self.germline_cache_fasta),
+        ):
+            if val:
+                refs.append((label, val))
+        for ds in self.normal_datasets:
+            for k in ("reads_1", "reads_2", "bam", "bai", "cram"):
+                v = getattr(ds, k)
+                if v:
+                    refs.append((f"normal:{ds.sequencing}:{k}", v))
+        for tp, tp_data in self.timepoints.items():
+            for ds in tp_data.datasets:
+                for k in ("reads_1", "reads_2", "bam", "bai", "cram"):
+                    v = getattr(ds, k)
+                    if v:
+                        refs.append((f"{tp}:{ds.role}:{ds.sequencing}:{k}", v))
+            for art in tp_data.artifacts:
+                for k, v in art.as_artifact_map().items():
+                    if k == "sv_vcfs":
+                        for svp in v.split(";"):
+                            if svp:
+                                refs.append((f"{tp}:artifact:sv_vcf", svp))
+                    elif v:
+                        refs.append((f"{tp}:artifact:{k}", v))
+        for pre in self.precomputed_tsa:
+            refs.append((f"precomputed_tsa:{pre.run_id}:file", pre.file))
+            if pre.metadata_file:
+                refs.append((f"precomputed_tsa:{pre.run_id}:metadata_file", pre.metadata_file))
+        return refs
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PatientCase:
@@ -464,7 +647,6 @@ class PatientCase:
                 if isinstance(tp_val, Mapping):
                     tp_map[str(tp_key)] = TimepointData.from_dict(str(tp_key), tp_val, default_sample=sample_id)
         elif data.get("datasets") or data.get("artifacts"):
-            # Convenience single-timepoint shorthand (defaults to T0)
             tp_name = str(data.get("timepoint") or "T0")
             tp_map[tp_name] = TimepointData.from_dict(tp_name, data, default_sample=sample_id)
 
@@ -476,6 +658,12 @@ class PatientCase:
                 items = [v] if isinstance(v, Mapping) else (list(v) if isinstance(v, list) else [])
                 joint_map[key] = tuple(MaterializedArtifacts.from_dict(a) for a in items if isinstance(a, Mapping))
 
+        raw_pre_tsa = data.get("precomputed_tsa") or ()
+        pre_tsa = tuple(PrecomputedTSARun.from_dict(p) for p in raw_pre_tsa if isinstance(p, Mapping))
+
+        ens_rel = int(data.get("ensembl_release") or 115)
+        ens_rels = _int_tuple(data.get("ensembl_releases")) or (ens_rel,)
+
         meta = data.get("metadata")
         return cls(
             sample_id=sample_id,
@@ -483,11 +671,19 @@ class PatientCase:
             genome=str(data.get("genome") or "GRCh38"),
             genome_fasta=str(data.get("genome_fasta") or ""),
             annotation_gtf=str(data.get("annotation_gtf") or ""),
-            ensembl_release=int(data.get("ensembl_release") or 115),
+            cram_reference=str(data.get("cram_reference") or ""),
+            ensembl_release=ens_rel,
+            ensembl_releases=ens_rels,
             hla_alleles=_normalize_alleles(data.get("hla_alleles") or data.get("hla")),
+            germline_vcf=str(data.get("germline_vcf") or ""),
+            germline_sv_vcf=str(data.get("germline_sv_vcf") or ""),
+            germline_cache_fasta=str(data.get("germline_cache_fasta") or ""),
+            netmhcpan_bin=str(data.get("netmhcpan_bin") or ""),
+            score_cache=str(data.get("score_cache") or ""),
             normal_datasets=tuple(normal_ds),
             timepoints=tp_map,
             joint_artifacts=joint_map,
+            precomputed_tsa=pre_tsa,
             metadata={str(k): str(v) for k, v in meta.items()} if isinstance(meta, Mapping) else {},
         )
 
@@ -500,13 +696,22 @@ class PatientCase:
             "sample_id": self.sample_id,
             "genome": self.genome,
             "ensembl_release": self.ensembl_release,
+            "ensembl_releases": list(self.ensembl_releases),
         }
-        if self.cancer_type:
-            out["cancer_type"] = self.cancer_type
-        if self.genome_fasta:
-            out["genome_fasta"] = self.genome_fasta
-        if self.annotation_gtf:
-            out["annotation_gtf"] = self.annotation_gtf
+        for k in (
+            "cancer_type",
+            "genome_fasta",
+            "annotation_gtf",
+            "cram_reference",
+            "germline_vcf",
+            "germline_sv_vcf",
+            "germline_cache_fasta",
+            "netmhcpan_bin",
+            "score_cache",
+        ):
+            val = getattr(self, k)
+            if val:
+                out[k] = val
         if self.hla_alleles:
             out["hla_alleles"] = list(self.hla_alleles)
         if self.normal_datasets:
@@ -517,6 +722,8 @@ class PatientCase:
             out["joint_artifacts"] = {
                 format_plus(k): [a.to_dict() for a in v] for k, v in self.joint_artifacts.items()
             }
+        if self.precomputed_tsa:
+            out["precomputed_tsa"] = [p.to_dict() for p in self.precomputed_tsa]
         if self.metadata:
             out["metadata"] = dict(self.metadata)
         return out
@@ -584,7 +791,7 @@ class TrackSpec:
 
 @dataclass(frozen=True)
 class ExperimentSpec:
-    """Declarative multi-pipeline experiment plan (matrix expansion and/or explicit tracks)."""
+    """Declarative multi-pipeline experiment plan (matrix expansion, explicit tracks, budget & schedule controls)."""
 
     name: str = "default"
     timepoint_groups: tuple[tuple[str, ...], ...] = ()
@@ -594,11 +801,24 @@ class ExperimentSpec:
     epitope_methods: tuple[str, ...] = ()
     native_tsa_pipelines: tuple[str, ...] = ()
     rescore_native_with_topiary: bool = False
+    include_precomputed_tsa: bool = True
     tracks: tuple[TrackSpec, ...] = ()
     mhc_predictor: str = "mhcflurry"
     profile: str = "singularity"
+    compute_target: str = "local"
+    max_parallel: int = 2
+    budget_usd: float | None = None
+    continue_on_error: bool = True
+    allow_partial_merge: bool = False
     run_tsamerge: bool = True
     tsamerge_preset: str = "mutant-only"
+    tsamerge_wt_action: str = "filter"
+    tsamerge_il_indistinguishable: bool = True
+    tsamerge_germline_action: str = "mark"
+    tsamerge_score_mhcflurry: bool = True
+    tsamerge_score_netmhcpan: bool = False
+    tsamerge_selection_mode: str = "union"
+    tsamerge_pdf_report: bool = True
     tsamerge_extra_args: tuple[str, ...] = ()
 
     @classmethod
@@ -613,16 +833,14 @@ class ExperimentSpec:
                     out.append(normed)
             return tuple(out)
 
-        def _str_tuple(raw: Any) -> tuple[str, ...]:
-            if not raw:
-                return ()
-            if isinstance(raw, str):
-                return tuple(tok.strip() for tok in raw.split(",") if tok.strip())
-            return tuple(str(x).strip() for x in raw if str(x).strip())
-
         raw_matrix = data.get("matrix")
         matrix: Mapping[str, Any] = raw_matrix if isinstance(raw_matrix, Mapping) else data
         raw_tracks = data.get("tracks") or ()
+        raw_compute = data.get("compute")
+        compute: Mapping[str, Any] = raw_compute if isinstance(raw_compute, Mapping) else data
+        raw_merge = data.get("tsamerge")
+        merge_cfg: Mapping[str, Any] = raw_merge if isinstance(raw_merge, Mapping) else data
+
         return cls(
             name=str(data.get("name") or "default"),
             timepoint_groups=_groups(matrix.get("timepoint_groups") or matrix.get("timepoints"), normalize_timepoints),
@@ -634,12 +852,35 @@ class ExperimentSpec:
                 matrix.get("native_tsa_pipelines") or matrix.get("native_tsa") or matrix.get("end_to_end")
             ),
             rescore_native_with_topiary=bool(matrix.get("rescore_native_with_topiary", False)),
+            include_precomputed_tsa=bool(data.get("include_precomputed_tsa", True)),
             tracks=tuple(TrackSpec.from_dict(t) for t in raw_tracks if isinstance(t, Mapping)),
             mhc_predictor=str(data.get("mhc_predictor") or "mhcflurry"),
             profile=str(data.get("profile") or "singularity"),
+            compute_target=str(compute.get("target") or compute.get("compute_target") or "local"),
+            max_parallel=max(1, int(compute.get("max_parallel") or 2)),
+            budget_usd=_optional_float(compute.get("budget_usd")),
+            continue_on_error=bool(compute.get("continue_on_error", True)),
+            allow_partial_merge=bool(compute.get("allow_partial_merge", False)),
             run_tsamerge=bool(data.get("run_tsamerge", True)),
-            tsamerge_preset=str(data.get("tsamerge_preset") or "mutant-only"),
-            tsamerge_extra_args=_str_tuple(data.get("tsamerge_extra_args")),
+            tsamerge_preset=str(merge_cfg.get("preset") or data.get("tsamerge_preset") or "mutant-only"),
+            tsamerge_wt_action=str(merge_cfg.get("wt_action") or data.get("tsamerge_wt_action") or "filter"),
+            tsamerge_il_indistinguishable=bool(
+                merge_cfg.get("il_indistinguishable", data.get("tsamerge_il_indistinguishable", True))
+            ),
+            tsamerge_germline_action=str(
+                merge_cfg.get("germline_action") or data.get("tsamerge_germline_action") or "mark"
+            ),
+            tsamerge_score_mhcflurry=bool(
+                merge_cfg.get("score_mhcflurry", data.get("tsamerge_score_mhcflurry", True))
+            ),
+            tsamerge_score_netmhcpan=bool(
+                merge_cfg.get("score_netmhcpan", data.get("tsamerge_score_netmhcpan", False))
+            ),
+            tsamerge_selection_mode=str(
+                merge_cfg.get("selection_mode") or data.get("tsamerge_selection_mode") or "union"
+            ),
+            tsamerge_pdf_report=bool(merge_cfg.get("pdf_report", data.get("tsamerge_pdf_report", True))),
+            tsamerge_extra_args=_str_tuple(merge_cfg.get("extra_args") or data.get("tsamerge_extra_args")),
         )
 
     @classmethod

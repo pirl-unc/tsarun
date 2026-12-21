@@ -1,16 +1,23 @@
-"""Execution backends for ``tsarun``: safe script bundle emission, local DAG runner, and ``runplz`` cloud/HPC generator."""
+"""Execution backends for ``tsarun``: script bundle, parallel local DAG runner with live monitoring & QC, and ``runplz``."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import shlex
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .monitor import RunMonitor
 from .planner import ExecutionPlan, PlannedStep
+from .preflight import PreflightReport, run_preflight
+from .report import RunReport, build_run_report, write_run_report
+from .schedule import ComputeSchedule, build_compute_schedule, format_short_schedule_banner
+from .schema import PatientCase
 
 
 @dataclass(frozen=True)
@@ -18,14 +25,17 @@ class StepReceipt:
     """Execution outcome receipt recorded per DAG node."""
 
     step_id: str
-    status: str  # planned, skipped_existing, succeeded, failed
+    status: str  # planned, skipped_existing, succeeded, failed, blocked
     returncode: int = 0
     duration_sec: float = 0.0
     command: str = ""
     message: str = ""
+    stdout_log: str = ""
+    stderr_log: str = ""
+    peak_rss_mb: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "step_id": self.step_id,
             "status": self.status,
             "returncode": self.returncode,
@@ -33,6 +43,13 @@ class StepReceipt:
             "command": self.command,
             "message": self.message,
         }
+        if self.stdout_log:
+            out["stdout_log"] = self.stdout_log
+        if self.stderr_log:
+            out["stderr_log"] = self.stderr_log
+        if self.peak_rss_mb is not None:
+            out["peak_rss_mb"] = round(self.peak_rss_mb, 1)
+        return out
 
 
 @dataclass(frozen=True)
@@ -47,11 +64,19 @@ class ExecutionSummary:
     dag_md: str
     master_script: str
     runplz_script: str = ""
+    compute_plan_json: str = ""
+    compute_plan_md: str = ""
+    preflight_json: str = ""
+    dashboard_html: str = ""
+    status_json: str = ""
+    report_md: str = ""
+    report_json: str = ""
+    report_html: str = ""
     receipts: tuple[StepReceipt, ...] = field(default_factory=tuple)
 
     @property
     def ok(self) -> bool:
-        return all(r.status != "failed" for r in self.receipts)
+        return all(r.status not in {"failed", "blocked"} for r in self.receipts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,22 +89,28 @@ class ExecutionSummary:
             "dag_md": self.dag_md,
             "master_script": self.master_script,
             "runplz_script": self.runplz_script,
+            "compute_plan_json": self.compute_plan_json,
+            "compute_plan_md": self.compute_plan_md,
+            "preflight_json": self.preflight_json,
+            "dashboard_html": self.dashboard_html,
+            "status_json": self.status_json,
+            "report_md": self.report_md,
+            "report_json": self.report_json,
+            "report_html": self.report_html,
             "receipts": [r.to_dict() for r in self.receipts],
         }
 
 
-def _render_runplz_app(plan: ExecutionPlan) -> str:
-    """Generate a ready-to-run ``runplz`` Python job module executing every DAG step on local/Slurm/cloud backends."""
+def _render_runplz_app(plan: ExecutionPlan, schedule: ComputeSchedule) -> str:
+    """Generate a ready-to-run ``runplz`` Python job module executing DAG steps in parallel waves."""
     lines = [
-        '"""Auto-generated runplz job module for tsarun execution plan."""',
+        '"""Auto-generated runplz job module for tsarun execution plan (wave-parallel)."""',
         "",
         "from __future__ import annotations",
         "",
-        "import os",
         "import subprocess",
-        "from pathlib import Path",
         "",
-        "from runplz import App, Image",
+        "from runplz import App, Image, gather",
         "",
         f'app = App("tsarun-{plan.sample_id}-{plan.experiment_name}")',
         "",
@@ -107,49 +138,68 @@ def _render_runplz_app(plan: ExecutionPlan) -> str:
         [
             "@app.local_entrypoint()",
             "def main() -> None:",
-            "    # Executes planned stages in topological order; customize with .spawn()/gather() for parallel waves.",
+            "    # Dispatches each topological wave concurrently via .spawn() + gather()",
         ]
     )
-    for step in plan.topological_steps():
-        lines.append(f'    res = step_{step.step_id}.remote()')
-        lines.append(f'    print({step.step_id!r}, res)')
+    for w in schedule.waves:
+        lines.append(f"    # Wave {w.wave} ({len(w.step_ids)} step(s), est. {w.wall_clock_s:.0f}s, ${w.estimated_usd:.2f})")
+        handles = ", ".join(f"step_{sid}.spawn()" for sid in w.step_ids)
+        lines.append(f"    wave_{w.wave}_res = gather([{handles}])")
+        lines.append(f'    print("Wave {w.wave}:", wave_{w.wave}_res)')
     lines.append("")
     return "\n".join(lines)
 
 
-def write_script_bundle(plan: ExecutionPlan, *, out_dir: str | Path | None = None) -> ExecutionSummary:
-    """Materialize a complete, auditable, runnable bundle without executing heavy bioinformatics tools.
+def write_script_bundle(
+    plan: ExecutionPlan,
+    *,
+    out_dir: str | Path | None = None,
+    case: PatientCase | None = None,
+    target: str = "local",
+    max_parallel: int = 2,
+    budget_usd: float | None = None,
+) -> ExecutionSummary:
+    """Materialize a complete, auditable, runnable bundle without executing heavy tools.
 
-    Writes:
-    - ``plan.json`` (full compiled DAG + skipped audit records)
-    - ``dag.md`` (human-readable summary + Mermaid flowchart + skipped table)
-    - ``configs/*`` (all Nextflow/Snakemake/WDL/RAFT/Magnetar samplesheets & configs)
-    - ``scripts/<step_id>.sh`` (one executable script per DAG step)
-    - ``run_all.sh`` (topological master launcher)
-    - ``runplz_app.py`` (``runplz`` remote/Slurm/GCP/AWS/Modal/Brev/Colab job wrapper)
-    - ``<sample>_tsamerge_runs.json`` & ``<sample>_tsamerge_runs.tsv`` (``tsamerge merge --runs`` manifests)
+    Writes ``plan.json``, ``dag.md``, ``compute_plan.json``, ``COMPUTE_PLAN.md``,
+    ``preflight.json`` (if ``case`` provided), initial ``status.json`` + ``dashboard.html``,
+    ``configs/*``, ``scripts/*``, ``run_all.sh``, ``runplz_app.py``, and ``tsamerge`` manifests.
     """
-    target = Path(out_dir) if out_dir is not None else Path(plan.out_dir)
-    target.mkdir(parents=True, exist_ok=True)
-    configs_dir = target / "configs"
-    scripts_dir = target / "scripts"
+    target_dir = Path(out_dir) if out_dir is not None else Path(plan.out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    configs_dir = target_dir / "configs"
+    scripts_dir = target_dir / "scripts"
+    logs_dir = target_dir / "logs"
     configs_dir.mkdir(parents=True, exist_ok=True)
     scripts_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Write all generated pipeline configs/samplesheets
+    schedule = build_compute_schedule(
+        plan,
+        target=target,
+        max_parallel=max_parallel,
+        budget_usd=budget_usd,
+    )
+
+    preflight_json_path = ""
+    if case is not None:
+        pf = run_preflight(plan, case, backend="script")
+        pf_path = target_dir / "preflight.json"
+        pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
+        preflight_json_path = str(pf_path)
+
     for step in plan.topological_steps():
         for rel_path, content in step.generated_files.items():
-            cfg_file = target / rel_path
+            cfg_file = target_dir / rel_path
             cfg_file.parent.mkdir(parents=True, exist_ok=True)
             cfg_file.write_text(content, encoding="utf-8")
 
-    # 2. Write per-step executable scripts and master launcher
     master_lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         "",
         f"# Master tsarun topological launcher for {plan.sample_id} ({plan.experiment_name})",
-        f'ROOT_DIR="{target}"',
+        f'ROOT_DIR="{target_dir}"',
         "",
     ]
     receipts: list[StepReceipt] = []
@@ -170,29 +220,33 @@ def write_script_bundle(plan: ExecutionPlan, *, out_dir: str | Path | None = Non
         master_lines.append(f"bash {shlex.quote(str(script_path))}")
         receipts.append(StepReceipt(step_id=step.step_id, status="planned", command=step.shell_command))
 
-    master_script = target / "run_all.sh"
+    master_script = target_dir / "run_all.sh"
     master_script.write_text("\n".join(master_lines) + "\n", encoding="utf-8")
     master_script.chmod(0o755)
 
-    # 3. Write tsamerge manifests (JSON + TSV)
-    runs_json = target / f"{plan.sample_id}_tsamerge_runs.json"
-    runs_tsv = target / f"{plan.sample_id}_tsamerge_runs.tsv"
+    runs_json = target_dir / f"{plan.sample_id}_tsamerge_runs.json"
+    runs_tsv = target_dir / f"{plan.sample_id}_tsamerge_runs.tsv"
     runs_json.write_text(
-        json.dumps(plan.to_tsamerge_manifest(relative_to=target), indent=2) + "\n",
+        json.dumps(plan.to_tsamerge_manifest(relative_to=target_dir), indent=2) + "\n",
         encoding="utf-8",
     )
-    runs_tsv.write_text(plan.to_tsamerge_tsv(relative_to=target), encoding="utf-8")
+    runs_tsv.write_text(plan.to_tsamerge_tsv(relative_to=target_dir), encoding="utf-8")
 
-    # 4. Write plan.json, dag.md, and runplz_app.py
-    plan_json = target / "plan.json"
+    plan_json = target_dir / "plan.json"
     plan_json.write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    cp_json = target_dir / "compute_plan.json"
+    cp_md = target_dir / "COMPUTE_PLAN.md"
+    cp_json.write_text(json.dumps(schedule.to_dict(), indent=2) + "\n", encoding="utf-8")
+    cp_md.write_text(schedule.to_markdown(), encoding="utf-8")
 
     dag_lines = [
         f"# tsarun Execution Plan — {plan.sample_id} ({plan.experiment_name})",
         "",
-        f"- **Steps:** {len(plan.steps)}",
+        f"- **Steps:** {len(plan.steps)} ({len(schedule.waves)} waves, est. wall-clock `{schedule.scheduled_wall_clock_s:.0f}s`)",
         f"- **Materialized TSA Runs (for `tsamerge`):** {len(plan.tsa_runs)}",
         f"- **Skipped / Pruned Combinations:** {len(plan.skipped)}",
+        f"- **Estimated Cost (`{schedule.target}`):** `${schedule.budget.estimated_usd:.2f}`",
         "",
         "## DAG",
         "",
@@ -202,13 +256,14 @@ def write_script_bundle(plan: ExecutionPlan, *, out_dir: str | Path | None = Non
         "",
         "## TSA Runs Emitted to `tsamerge`",
         "",
-        "| `run_id` | Timepoints | Sequencing | Genomics | ORF Method | Epitope Method | Format |",
-        "|---|---|---|---|---|---|---|",
+        "| `run_id` | Timepoints | Sequencing | Genomics | ORF Method | Epitope Method | Format | Origin |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for run in plan.tsa_runs:
         dag_lines.append(
             f"| `{run.run_id}` | {'+'.join(run.timepoints) or '-'} | {'+'.join(run.sequencing) or '-'} "
-            f"| {run.genomics or '-'} | {run.orf_method or '-'} | {run.epitope_method or '-'} | `{run.format}` |"
+            f"| {run.genomics or '-'} | {run.orf_method or '-'} | {run.epitope_method or '-'} | `{run.format}` "
+            f"| {'precomputed' if run.precomputed else 'fresh'} |"
         )
     if plan.skipped:
         dag_lines.extend(
@@ -226,21 +281,29 @@ def write_script_bundle(plan: ExecutionPlan, *, out_dir: str | Path | None = Non
                 f"| {sk.genomics or '-'} | {sk.orf_method or '-'} | {sk.epitope_method or '-'} | {sk.reason} |"
             )
 
-    dag_md = target / "dag.md"
+    dag_md = target_dir / "dag.md"
     dag_md.write_text("\n".join(dag_lines) + "\n", encoding="utf-8")
 
-    runplz_script = target / "runplz_app.py"
-    runplz_script.write_text(_render_runplz_app(plan), encoding="utf-8")
+    runplz_script = target_dir / "runplz_app.py"
+    runplz_script.write_text(_render_runplz_app(plan, schedule), encoding="utf-8")
+
+    monitor = RunMonitor(plan, schedule, target_dir, quiet=True)
+    monitor.write_initial_planned()
 
     return ExecutionSummary(
         backend="script",
-        out_dir=str(target),
+        out_dir=str(target_dir),
         plan_json=str(plan_json),
         runs_json=str(runs_json),
         runs_tsv=str(runs_tsv),
         dag_md=str(dag_md),
         master_script=str(master_script),
         runplz_script=str(runplz_script),
+        compute_plan_json=str(cp_json),
+        compute_plan_md=str(cp_md),
+        preflight_json=preflight_json_path,
+        dashboard_html=str(monitor.dashboard_path),
+        status_json=str(monitor.status_path),
         receipts=tuple(receipts),
     )
 
@@ -248,83 +311,324 @@ def write_script_bundle(plan: ExecutionPlan, *, out_dir: str | Path | None = Non
 def _step_outputs_exist(step: PlannedStep) -> bool:
     if not step.outputs:
         return False
-    return all(Path(p).exists() for p in step.outputs.values())
+    for p_str in step.outputs.values():
+        p = Path(p_str)
+        if not p.exists():
+            return False
+        if p.is_file() and p.stat().st_size == 0:
+            return False
+    return True
+
+
+def _tail_nonempty_line(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        from .report import _strip_time_l_lines
+
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        cleaned = [ln.strip() for ln in _strip_time_l_lines(raw) if ln.strip()]
+        return cleaned[-1][:180] if cleaned else ""
+    except OSError:
+        return ""
+
+
+def _parse_peak_rss_mb(stderr_text: str) -> float | None:
+    """Extract peak RSS (MB) from macOS `/usr/bin/time -l` or Linux `/usr/bin/time -v` if present."""
+    for line in stderr_text.splitlines():
+        low = line.lower().strip()
+        if "maximum resident set size" in low:
+            nums = [tok for tok in low.replace(":", " ").split() if tok.isdigit()]
+            if nums:
+                val = float(nums[0])
+                # macOS reports bytes; Linux reports KiB
+                return round(val / (1024 * 1024), 1) if sys.platform == "darwin" else round(val / 1024.0, 1)
+    return None
+
+
+def _run_single_step(
+    step: PlannedStep,
+    *,
+    logs_dir: Path,
+    monitor: RunMonitor,
+) -> StepReceipt:
+    stdout_path = logs_dir / f"{step.step_id}.stdout.log"
+    stderr_path = logs_dir / f"{step.step_id}.stderr.log"
+    monitor.update_step(step.step_id, "running", message=f"Launching {step.display_name}")
+
+    t0 = time.monotonic()
+    cmd = ["bash", "-euo", "pipefail", "-c", step.shell_command]
+    # Use /usr/bin/time -l on macOS if present so we record real Peak RSS per step
+    use_time = sys.platform == "darwin" and Path("/usr/bin/time").is_file()
+    exec_cmd = ["/usr/bin/time", "-l", *cmd] if use_time else cmd
+
+    with stdout_path.open("w", encoding="utf-8") as fout, stderr_path.open("w", encoding="utf-8") as ferr:
+        proc = subprocess.Popen(exec_cmd, stdout=fout, stderr=ferr, text=True)
+        last_heartbeat = t0
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            now = time.monotonic()
+            if now - last_heartbeat >= 5.0:
+                tail = _tail_nonempty_line(stderr_path) or _tail_nonempty_line(stdout_path)
+                monitor.update_step(step.step_id, "running", last_log_line=tail)
+                last_heartbeat = now
+            time.sleep(0.2)
+
+    elapsed = time.monotonic() - t0
+    stderr_txt = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+    peak_rss = _parse_peak_rss_mb(stderr_txt)
+    last_line = _tail_nonempty_line(stderr_path) or _tail_nonempty_line(stdout_path)
+
+    if proc.returncode == 0:
+        monitor.update_step(
+            step.step_id,
+            "succeeded",
+            returncode=0,
+            duration_s=elapsed,
+            peak_rss_mb=peak_rss,
+            last_log_line=last_line,
+        )
+        return StepReceipt(
+            step_id=step.step_id,
+            status="succeeded",
+            returncode=0,
+            duration_sec=elapsed,
+            command=step.shell_command,
+            stdout_log=str(stdout_path),
+            stderr_log=str(stderr_path),
+            peak_rss_mb=peak_rss,
+        )
+
+    msg = last_line or f"Exited with code {proc.returncode}"
+    monitor.update_step(
+        step.step_id,
+        "failed",
+        returncode=proc.returncode,
+        duration_s=elapsed,
+        peak_rss_mb=peak_rss,
+        message=msg,
+        last_log_line=last_line,
+    )
+    return StepReceipt(
+        step_id=step.step_id,
+        status="failed",
+        returncode=proc.returncode,
+        duration_sec=elapsed,
+        command=step.shell_command,
+        message=msg,
+        stdout_log=str(stdout_path),
+        stderr_log=str(stderr_path),
+        peak_rss_mb=peak_rss,
+    )
 
 
 def execute_local(
     plan: ExecutionPlan,
     *,
     out_dir: str | Path | None = None,
+    case: PatientCase | None = None,
+    target: str = "local",
+    max_parallel: int = 2,
+    budget_usd: float | None = None,
     resume: bool = True,
-    stop_on_error: bool = True,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
+    quiet: bool = False,
 ) -> ExecutionSummary:
-    """Materialize the script bundle and execute planned steps locally in topological order."""
-    bundle = write_script_bundle(plan, out_dir=out_dir)
-    target = Path(bundle.out_dir)
-    receipts: list[StepReceipt] = []
-    failed_steps: set[str] = set()
+    """Execute planned DAG locally with wave concurrency, live monitoring, and full forensic QC report."""
+    bundle = write_script_bundle(
+        plan,
+        out_dir=out_dir,
+        case=case,
+        target=target,
+        max_parallel=max_parallel,
+        budget_usd=budget_usd,
+    )
+    target_dir = Path(bundle.out_dir)
+    logs_dir = target_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
 
-    for step in plan.topological_steps():
-        if any(dep in failed_steps for dep in step.depends_on):
-            receipts.append(
-                StepReceipt(
-                    step_id=step.step_id,
-                    status="failed",
-                    returncode=-1,
-                    command=step.shell_command,
-                    message="Upstream dependency failed",
-                )
-            )
-            failed_steps.add(step.step_id)
-            continue
+    schedule = build_compute_schedule(
+        plan,
+        target=target,
+        max_parallel=max_parallel,
+        budget_usd=budget_usd,
+    )
+    pf: PreflightReport | None = None
+    if case is not None:
+        pf = run_preflight(plan, case, backend="local")
+        pf_path = target_dir / "preflight.json"
+        pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
 
-        if resume and _step_outputs_exist(step):
-            receipts.append(
-                StepReceipt(
-                    step_id=step.step_id,
-                    status="skipped_existing",
-                    returncode=0,
-                    command=step.shell_command,
-                    message="All expected outputs already exist",
-                )
-            )
-            continue
+    if not quiet:
+        print(format_short_schedule_banner(schedule), file=sys.stderr, flush=True)
 
-        t0 = time.monotonic()
-        proc = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", step.shell_command],
-            capture_output=True,
-            text=True,
-            check=False,
+    if schedule.budget.over_budget:
+        raise RuntimeError(
+            f"Planned estimated spend (${schedule.budget.estimated_usd:.2f}) exceeds budget cap "
+            f"(${schedule.budget.budget_usd:.2f}). Raise --budget-usd or prune tracks."
         )
-        elapsed = time.monotonic() - t0
-        if proc.returncode == 0:
-            receipts.append(
-                StepReceipt(
-                    step_id=step.step_id,
-                    status="succeeded",
-                    returncode=0,
-                    duration_sec=elapsed,
-                    command=step.shell_command,
-                )
-            )
-        else:
-            msg = (proc.stderr or proc.stdout or "").strip()[-400:]
-            receipts.append(
-                StepReceipt(
-                    step_id=step.step_id,
-                    status="failed",
-                    returncode=proc.returncode,
-                    duration_sec=elapsed,
-                    command=step.shell_command,
-                    message=msg,
-                )
-            )
-            failed_steps.add(step.step_id)
-            if stop_on_error:
+
+    monitor = RunMonitor(plan, schedule, target_dir, quiet=quiet)
+    monitor.start_run(message=f"Executing {len(plan.steps)} steps (max_parallel={max_parallel})")
+    t_run_start = time.monotonic()
+
+    topo = plan.topological_steps()
+    by_id = {s.step_id: s for s in topo}
+    receipts_by_id: dict[str, StepReceipt] = {}
+    succeeded_steps: set[str] = set()
+    failed_steps: set[str] = set()
+    pending: set[str] = set(by_id.keys())
+    in_flight: dict[concurrent.futures.Future[StepReceipt], PlannedStep] = {}
+    partial_merge_note = ""
+    halted = False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel)) as pool:
+        while pending or in_flight:
+            # 1. Propagate blocked status & schedule newly ready steps
+            made_progress = True
+            while made_progress and not halted:
+                made_progress = False
+                for sid in list(pending):
+                    step = by_id[sid]
+                    failed_deps = [d for d in step.depends_on if d in failed_steps]
+                    if failed_deps:
+                        # Optional partial merge: allow tsamerge to run on all materialized passing runs!
+                        if allow_partial_merge and sid == plan.tsamerge_step_id:
+                            # Wait until all non-failed deps are settled
+                            unsettled = [d for d in step.depends_on if d in by_id and d not in succeeded_steps and d not in failed_steps]
+                            if unsettled:
+                                continue
+                            valid_runs = [
+                                r
+                                for r in plan.tsa_runs
+                                if (r.precomputed and Path(r.file).exists())
+                                or (r.step_id in succeeded_steps and Path(r.file).exists())
+                            ]
+                            excluded_runs = [r.run_id for r in plan.tsa_runs if r not in valid_runs]
+                            if valid_runs:
+                                allowed_ids = {r.run_id for r in valid_runs}
+                                Path(bundle.runs_json).write_text(
+                                    json.dumps(
+                                        plan.to_tsamerge_manifest(relative_to=target_dir, allowed_run_ids=allowed_ids),
+                                        indent=2,
+                                    )
+                                    + "\n",
+                                    encoding="utf-8",
+                                )
+                                Path(bundle.runs_tsv).write_text(
+                                    plan.to_tsamerge_tsv(relative_to=target_dir, allowed_run_ids=allowed_ids),
+                                    encoding="utf-8",
+                                )
+                                audit_doc = {
+                                    "included_runs": sorted(allowed_ids),
+                                    "excluded_failed_runs": excluded_runs,
+                                    "failed_upstream_steps": failed_deps,
+                                }
+                                (target_dir / "partial_merge_audit.json").write_text(
+                                    json.dumps(audit_doc, indent=2) + "\n",
+                                    encoding="utf-8",
+                                )
+                                partial_merge_note = (
+                                    f"Merged {len(valid_runs)}/{len(plan.tsa_runs)} materialized runs; "
+                                    f"excluded {len(excluded_runs)} failed run(s): {', '.join(excluded_runs)}"
+                                )
+                                # Fall through to submit tsamerge!
+                            else:
+                                pending.remove(sid)
+                                failed_steps.add(sid)
+                                msg = f"Upstream dependencies failed ({', '.join(failed_deps)}); 0 valid runs for partial merge"
+                                monitor.update_step(sid, "blocked", returncode=-1, message=msg)
+                                receipts_by_id[sid] = StepReceipt(
+                                    step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
+                                )
+                                made_progress = True
+                                continue
+                        else:
+                            pending.remove(sid)
+                            failed_steps.add(sid)
+                            msg = f"Blocked by failed upstream step(s): {', '.join(failed_deps)}"
+                            monitor.update_step(sid, "blocked", returncode=-1, message=msg)
+                            receipts_by_id[sid] = StepReceipt(
+                                step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
+                            )
+                            made_progress = True
+                            continue
+
+                    # Check if all non-failed deps are satisfied
+                    deps_ready = all(
+                        d in succeeded_steps or (allow_partial_merge and sid == plan.tsamerge_step_id and d in failed_steps)
+                        for d in step.depends_on
+                        if d in by_id
+                    )
+                    if not deps_ready:
+                        continue
+
+                    # Check resume cache before taking a worker slot
+                    if resume and _step_outputs_exist(step):
+                        pending.remove(sid)
+                        succeeded_steps.add(sid)
+                        monitor.update_step(sid, "cached", returncode=0, duration_s=0.0, message="Outputs already materialized")
+                        receipts_by_id[sid] = StepReceipt(
+                            step_id=sid,
+                            status="skipped_existing",
+                            returncode=0,
+                            command=step.shell_command,
+                            message="All expected outputs already exist",
+                        )
+                        made_progress = True
+                        continue
+
+                    if len(in_flight) < max(1, max_parallel):
+                        pending.remove(sid)
+                        fut = pool.submit(_run_single_step, step, logs_dir=logs_dir, monitor=monitor)
+                        in_flight[fut] = step
+                        made_progress = True
+
+            if not in_flight:
+                if halted and pending:
+                    for sid in list(pending):
+                        pending.remove(sid)
+                        step = by_id[sid]
+                        msg = "Stopped after upstream failure (continue_on_error=False)"
+                        monitor.update_step(sid, "blocked", returncode=-1, message=msg)
+                        receipts_by_id[sid] = StepReceipt(
+                            step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
+                        )
                 break
 
-    state_file = target / "execution_state.json"
+            done_futs, _ = concurrent.futures.wait(
+                in_flight.keys(),
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done_futs:
+                step = in_flight.pop(fut)
+                rec = fut.result()
+                receipts_by_id[step.step_id] = rec
+                if rec.status in {"succeeded", "skipped_existing"}:
+                    succeeded_steps.add(step.step_id)
+                else:
+                    failed_steps.add(step.step_id)
+                    if not continue_on_error:
+                        halted = True
+
+    total_elapsed = time.monotonic() - t_run_start
+    monitor.finish_run()
+
+    ordered_receipts = tuple(receipts_by_id[s.step_id] for s in topo if s.step_id in receipts_by_id)
+    report: RunReport = build_run_report(
+        plan=plan,
+        schedule=schedule,
+        backend="local",
+        step_receipts=[r.to_dict() for r in ordered_receipts],
+        elapsed_s=total_elapsed,
+        preflight=pf,
+        partial_merge_note=partial_merge_note,
+    )
+    rep_json, rep_md, rep_html = write_run_report(report, target_dir)
+
     summary = ExecutionSummary(
         backend="local",
         out_dir=bundle.out_dir,
@@ -334,9 +638,17 @@ def execute_local(
         dag_md=bundle.dag_md,
         master_script=bundle.master_script,
         runplz_script=bundle.runplz_script,
-        receipts=tuple(receipts),
+        compute_plan_json=bundle.compute_plan_json,
+        compute_plan_md=bundle.compute_plan_md,
+        preflight_json=str(target_dir / "preflight.json") if pf is not None else bundle.preflight_json,
+        dashboard_html=str(monitor.dashboard_path),
+        status_json=str(monitor.status_path),
+        report_md=str(rep_md),
+        report_json=str(rep_json),
+        report_html=str(rep_html),
+        receipts=ordered_receipts,
     )
-    state_file.write_text(json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8")
+    (target_dir / "execution_state.json").write_text(json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8")
     return summary
 
 
@@ -344,11 +656,27 @@ def execute_runplz(
     plan: ExecutionPlan,
     *,
     out_dir: str | Path | None = None,
+    case: PatientCase | None = None,
     target_backend: str = "slurm",
+    budget_usd: float | None = None,
     submit: bool = False,
 ) -> ExecutionSummary:
-    """Emit a ``runplz`` job bundle and optionally dispatch it via ``runplz <target_backend> runplz_app.py``."""
-    bundle = write_script_bundle(plan, out_dir=out_dir)
+    """Emit a wave-parallel ``runplz`` job bundle and optionally dispatch it via ``runplz <target_backend>``."""
+    target_alias = {
+        "colab": "colab-highmem",
+        "gcp": "gcp-c3-standard-16",
+        "aws": "aws-c7i-4xlarge",
+        "modal": "modal-cpu-8",
+        "brev": "brev-l4",
+    }.get(target_backend, target_backend)
+    bundle = write_script_bundle(
+        plan,
+        out_dir=out_dir,
+        case=case,
+        target=target_alias,
+        max_parallel=8,
+        budget_usd=budget_usd,
+    )
     cmd = ["runplz", target_backend, bundle.runplz_script]
     if not submit:
         receipt = StepReceipt(
@@ -366,6 +694,11 @@ def execute_runplz(
             dag_md=bundle.dag_md,
             master_script=bundle.master_script,
             runplz_script=bundle.runplz_script,
+            compute_plan_json=bundle.compute_plan_json,
+            compute_plan_md=bundle.compute_plan_md,
+            preflight_json=bundle.preflight_json,
+            dashboard_html=bundle.dashboard_html,
+            status_json=bundle.status_json,
             receipts=(receipt,),
         )
 
@@ -389,5 +722,10 @@ def execute_runplz(
         dag_md=bundle.dag_md,
         master_script=bundle.master_script,
         runplz_script=bundle.runplz_script,
+        compute_plan_json=bundle.compute_plan_json,
+        compute_plan_md=bundle.compute_plan_md,
+        preflight_json=bundle.preflight_json,
+        dashboard_html=bundle.dashboard_html,
+        status_json=bundle.status_json,
         receipts=(receipt,),
     )

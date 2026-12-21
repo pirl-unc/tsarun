@@ -1,19 +1,16 @@
 """Command and samplesheet/config builders for every cataloged upstream pipeline.
 
-Each builder produces a :class:`BuiltCommand` containing:
-- ``command``: exact argv tuple (safe for ``subprocess.run`` and ``shlex.join``)
-- ``shell_script``: optional multi-line bash body when multiple chained CLI steps
-  are needed (e.g. ``samtools merge && samtools index`` or multi-step ``exacto``)
-- ``generated_files``: mapping of relative config/samplesheet paths to file contents
-  (written under ``<out_dir>/configs/`` by the runner)
-- ``outputs``: canonical artifact dictionary (``somatic_vcf``, ``germline_vcf``,
-  ``sv_vcf``, ``tumor_rna_bam``, ``hla_file``, ``tsa_output``, ``metadata_file``, …)
+Verified against live installations of ``isovar 2.23+``, ``topiary 6.28+``,
+``vaxrank 3.142+``, and ``tsamerge 0.6.14+``, and incorporating hardened production
+settings for ``nextNEOpi v1.5.0``, ``ScanNeo2``, ``nf-core/epitopeprediction v3.1.1``,
+``nf-core/oncoanalyser v3.0.1``, ``LENS``/``RAFT``, ``Magnetar``, and ``Nexus``.
 """
 
 from __future__ import annotations
 
 import json
 import shlex
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +19,8 @@ from typing import Any
 import yaml
 
 from .catalog import PipelineSpec
-from .schema import PatientCase, SequencingDataset, format_plus
+from .prep import NEXTNEOPI_50GB_CONFIG
+from .schema import ExperimentSpec, PatientCase, SequencingDataset, format_plus
 
 
 @dataclass(frozen=True)
@@ -34,6 +32,7 @@ class BuiltCommand:
     generated_files: dict[str, str] = field(default_factory=dict)
     shell_lines: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    required_binaries: tuple[str, ...] = ()
 
     @property
     def shell_command(self) -> str:
@@ -54,8 +53,15 @@ def _hla_csv(case: PatientCase, artifacts: Mapping[str, str]) -> str:
     return "HLA-A*02:01"
 
 
+def _hla_list(case: PatientCase) -> list[str]:
+    return list(case.hla_alleles) if case.hla_alleles else ["HLA-A*02:01"]
+
+
 def _hla_semicolon(case: PatientCase) -> str:
-    return ";".join(case.hla_alleles) if case.hla_alleles else "HLA-A*02:01"
+    # nf-core/epitopeprediction accepts A*01:01;B*08:01 or HLA-A*01:01;...
+    if not case.hla_alleles:
+        return "A*02:01"
+    return ";".join(a.replace("HLA-", "") for a in case.hla_alleles)
 
 
 def _step_label(case: PatientCase, timepoints: Sequence[str], sequencing: Sequence[str]) -> str:
@@ -65,6 +71,15 @@ def _step_label(case: PatientCase, timepoints: Sequence[str], sequencing: Sequen
     if sequencing:
         parts.append("_".join(sequencing))
     return "_".join(parts)
+
+
+def _sv_vcfs_from_artifacts(artifacts: Mapping[str, str]) -> list[str]:
+    raw = artifacts.get("sv_vcfs", "")
+    if raw:
+        return [p for p in raw.split(";") if p]
+    if artifacts.get("sv_vcf"):
+        return [artifacts["sv_vcf"]]
+    return []
 
 
 def build_merge_bam_step(
@@ -86,7 +101,8 @@ def build_merge_bam_step(
             shlex.join(merge_cmd),
             shlex.join(index_cmd),
         ),
-        outputs={"tumor_rna_bam": merged_bam},
+        outputs={"tumor_rna_bam": merged_bam, "tumor_rna_bai": f"{merged_bam}.bai"},
+        required_binaries=("samtools",),
     )
 
 
@@ -110,6 +126,34 @@ def build_merge_vcf_step(
             shlex.join(idx_cmd),
         ),
         outputs={artifact_key: merged_vcf},
+        required_binaries=("bcftools", "tabix"),
+    )
+
+
+def build_canonical_csq_prep_step(
+    *,
+    step_id: str,
+    input_vcf: str,
+    out_dir: Path,
+) -> BuiltCommand:
+    """Build canonical/MANE coding CSQ VCF pre-filter step for ``nf-core/epitopeprediction``."""
+    step_out = out_dir / "prep" / step_id
+    canon_vcf = str(step_out / "somatic_canonical_coding.vep.vcf")
+    cmd = [
+        sys.executable,
+        "-m",
+        "tsarun.prep",
+        "filter-canonical-csq",
+        "--input",
+        input_vcf,
+        "--output",
+        canon_vcf,
+    ]
+    return BuiltCommand(
+        command=tuple(cmd),
+        shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+        outputs={"canon_vep_vcf": canon_vcf},
+        required_binaries=(),
     )
 
 
@@ -158,14 +202,7 @@ def build_stage1_command(
             manifest_obj["normal_rna"] = [d.to_dict() for d in normal_rna]
         if case.cancer_type:
             manifest_obj["cancer_type"] = case.cancer_type
-        cmd = [
-            "magnetar",
-            "run",
-            "--manifest",
-            str(manifest_path),
-            "-o",
-            str(step_out),
-        ]
+        cmd = ["magnetar", "run", "--manifest", str(manifest_path), "-o", str(step_out)]
         if extra.get("gpu", True):
             cmd.append("--gpu")
         outputs = {
@@ -183,6 +220,7 @@ def build_stage1_command(
             command=tuple(cmd),
             outputs=outputs,
             generated_files={f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)},
+            required_binaries=("magnetar",),
         )
 
     # --- OpenVax front-door (Magnetar + Vaxrank/Isovar/Topiary) ---
@@ -218,6 +256,7 @@ def build_stage1_command(
                 "tsa_output": str(step_out / "vaxrank" / f"{label}_vaxrank_peptides.csv"),
             },
             generated_files={f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)},
+            required_binaries=("openvax",),
         )
 
     # --- LENS (via RAFT / Nextflow, default immunoNX genomics) ---
@@ -226,8 +265,7 @@ def build_stage1_command(
         rows = ["Patient_Name\tRun_Name\tDataset\tFile_Prefix\tSequencing_Type\tPlatform"]
         for ds in (*normal_dna, *tumor_dna, *tumor_rna):
             ds_type = "Normal" if ds.role == "normal_dna" else ("Tumor_RNA" if "rna" in ds.role else "Tumor")
-            prefix = ds.primary_path
-            rows.append(f"{case.sample_id}\t{label}\t{ds_type}\t{prefix}\t{ds.assay}\t{ds.sequencing}")
+            rows.append(f"{case.sample_id}\t{label}\t{ds_type}\t{ds.primary_path}\t{ds.assay}\t{ds.sequencing}")
         version = str(extra.get("version") or spec.default_version or "1.9.4")
         input_data = "bams" if (td0 and td0.is_aligned) else "fastqs"
         cmd = [
@@ -259,6 +297,7 @@ def build_stage1_command(
                 "tsa_output": lens_report,
             },
             generated_files={f"configs/{manifest_path.name}": "\n".join(rows) + "\n"},
+            required_binaries=("raft", "nextflow"),
         )
 
     # --- immunoNX (Griffith Lab WDL) ---
@@ -291,6 +330,7 @@ def build_stage1_command(
                 "hla_file": str(step_out / "hla" / f"{label}.hla.txt"),
             },
             generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
+            required_binaries=(runner_bin,),
         )
 
     # --- PIRL Nexus (short-read & long-read Nextflow workflows) ---
@@ -319,10 +359,7 @@ def build_stage1_command(
             "-profile",
             profile,
         ]
-        shell_lines = [
-            f"mkdir -p {shlex.quote(str(step_out))}",
-            shlex.join(dna_cmd),
-        ]
+        shell_lines = [f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(dna_cmd)]
         outputs: dict[str, str] = {
             "somatic_vcf": str(step_out / "dna" / f"{label}.somatic.vcf.gz"),
             "germline_vcf": str(step_out / "dna" / f"{label}.germline.vcf.gz"),
@@ -360,11 +397,13 @@ def build_stage1_command(
             shell_lines=tuple(shell_lines),
             outputs=outputs,
             generated_files=gen_files,
+            required_binaries=("nexus", "nextflow"),
         )
 
-    # --- nextNEOpi (Nextflow, hardened 50 GB option aware) ---
+    # --- nextNEOpi (Nextflow, hardened 50 GB config built-in) ---
     if pid == "nextneopi":
         batch_csv = cfg_dir / f"{step_id}_nextneopi.csv"
+        hardened_cfg = cfg_dir / f"{step_id}_nextneopi_50gb.config"
         rows = [
             "sample,DNA_N_R1,DNA_N_R2,DNA_T_R1,DNA_T_R2,RNA_T_R1,RNA_T_R2",
             ",".join(
@@ -387,16 +426,20 @@ def build_stage1_command(
             str(extra.get("version") or spec.default_version or "1.5.0"),
             "-profile",
             profile,
+            "-c",
+            str(extra.get("config") or hardened_cfg),
             "--batchFile",
             str(batch_csv),
             "--outputDir",
             str(step_out),
             "-resume",
         ]
-        if extra.get("config"):
-            cmd.extend(["-c", str(extra["config"])])
         return BuiltCommand(
             command=tuple(cmd),
+            shell_lines=(
+                f"mkdir -p {shlex.quote(str(step_out))}",
+                f"NXF_VER=22.10.8 {shlex.join(cmd)}",
+            ),
             outputs={
                 "somatic_vcf": str(step_out / "analyses" / label / "variants" / f"{label}.somatic.vcf.gz"),
                 "vep_vcf": str(step_out / "analyses" / label / "variants" / f"{label}.vep.vcf.gz"),
@@ -404,7 +447,11 @@ def build_stage1_command(
                 "hla_file": str(step_out / "analyses" / label / "hla" / f"{label}_hla.tsv"),
                 "tsa_output": str(step_out),
             },
-            generated_files={f"configs/{batch_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={
+                f"configs/{batch_csv.name}": "\n".join(rows) + "\n",
+                f"configs/{hardened_cfg.name}": NEXTNEOPI_50GB_CONFIG,
+            },
+            required_binaries=("nextflow", "singularity" if profile == "singularity" else "docker"),
         )
 
     # --- nf-core/oncoanalyser (Hartwig WiGiTS + NEO) ---
@@ -455,6 +502,7 @@ def build_stage1_command(
                 "tsa_output": str(group_dir),
             },
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
     # --- nf-core/sarek ---
@@ -495,6 +543,7 @@ def build_stage1_command(
                 "tumor_dna_bam": str(step_out / "preprocessing" / "recalibrated" / f"{label}.recal.cram"),
             },
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
     # --- nf-core/rnaseq, rnafusion, rnasplice ---
@@ -532,9 +581,10 @@ def build_stage1_command(
             command=tuple(cmd),
             outputs=outputs,
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
-    # --- nf-core/pacsomatic (PacBio HiFi tumor/normal Nextflow) ---
+    # --- nf-core/pacsomatic ---
     if pid == "nf-core/pacsomatic":
         sheet_csv = cfg_dir / f"{step_id}_pacsomatic.csv"
         rows = ["patient,status,sample,bam"]
@@ -567,9 +617,10 @@ def build_stage1_command(
                 "tumor_dna_bam": str(step_out / "hiphase" / f"{label}_tumor.haplotagged.bam"),
             },
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
-    # --- IntGenomicsLab/lrsomatic (PacBio HiFi & ONT somatic Nextflow) ---
+    # --- IntGenomicsLab/lrsomatic ---
     if pid == "lrsomatic":
         sheet_csv = cfg_dir / f"{step_id}_lrsomatic.csv"
         platform = "pacbio" if "PacBio" in sequencing else "ont"
@@ -603,9 +654,10 @@ def build_stage1_command(
                 "tumor_dna_bam": str(step_out / "alignments" / f"{label}_tumor.haplotagged.bam"),
             },
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
-    # --- EPI2ME Labs wf-somatic-variation (ONT somatic) ---
+    # --- EPI2ME Labs wf-somatic-variation ---
     if pid == "wf-somatic-variation":
         cmd = [
             "nextflow",
@@ -634,9 +686,10 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / f"{label}.wf-somatic-sv.vcf.gz"),
                 "tumor_dna_bam": td0.bam if (td0 and td0.bam) else str(step_out / f"{label}.tumor.bam"),
             },
+            required_binaries=("nextflow",),
         )
 
-    # --- EPI2ME Labs wf-transcriptomes (ONT cDNA/dRNA) ---
+    # --- EPI2ME Labs wf-transcriptomes ---
     if pid == "wf-transcriptomes":
         cmd = [
             "nextflow",
@@ -663,6 +716,7 @@ def build_stage1_command(
                 "splice_tsv": str(step_out / f"{label}.bambu_transcripts.tsv"),
                 "expression_tsv": str(step_out / f"{label}.gene_counts.tsv"),
             },
+            required_binaries=("nextflow",),
         )
 
     # --- PacBio HiFi-somatic-WDL ---
@@ -685,6 +739,7 @@ def build_stage1_command(
                 "tumor_dna_bam": str(step_out / f"{label}.tumor.haplotagged.bam"),
             },
             generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
+            required_binaries=("miniwdl",),
         )
 
     # --- Snakemake genomics / end-to-end pipelines ---
@@ -715,18 +770,17 @@ def build_stage1_command(
             str(step_out),
             "--rerun-incomplete",
         ]
-        outputs = {
-            "somatic_vcf": str(step_out / "results" / f"{label}.somatic.vcf.gz"),
-        }
+        outputs = {"somatic_vcf": str(step_out / "results" / f"{label}.somatic.vcf.gz")}
         if spec.has_native_epitopes:
             outputs["tsa_output"] = str(step_out / "results" / f"{label}.neoantigens.fa")
         return BuiltCommand(
             command=tuple(cmd),
             outputs=outputs,
             generated_files={f"configs/{cfg_path.name}": yaml.safe_dump(cfg_obj, sort_keys=False)},
+            required_binaries=("snakemake",),
         )
 
-    # --- nf-neoant / NeoQual-nf / NeoDisc ---
+    # --- nf-neoant ---
     if pid == "nf-neoant":
         sheet_csv = cfg_dir / f"{step_id}_nf_neoant.csv"
         rows = [
@@ -767,6 +821,7 @@ def build_stage1_command(
                 "metadata_file": str(step_out / "pvactools" / f"{label}.MHC_Class_I.all_epitopes.tsv"),
             },
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
         )
 
     if pid == "neodisc":
@@ -800,9 +855,9 @@ def build_stage1_command(
                 "tsa_output": str(step_out / f"{label}.neodisc_peptides.fa"),
             },
             generated_files={f"configs/{cfg_path.name}": yaml.safe_dump(cfg_obj, sort_keys=False)},
+            required_binaries=("docker",),
         )
 
-    # Generic fallback for any future Stage-1 entry
     cmd = [spec.engine, "run", spec.id, "--outdir", str(step_out)]
     return BuiltCommand(command=tuple(cmd), outputs={"somatic_vcf": str(step_out / f"{label}.somatic.vcf.gz")})
 
@@ -826,6 +881,8 @@ def build_stage2_orf_command(
     label = _step_label(case, timepoints, sequencing)
     pid = spec.id
     effective_cancer = cancer_type or case.cancer_type
+    germ_vcf = artifacts.get("germline_vcf") or case.germline_vcf
+    cram_ref = artifacts.get("cram_reference") or case.cram_reference
 
     if pid == "varcode":
         frag_tsv = str(step_out / f"{label}_varcode_fragments.tsv")
@@ -837,17 +894,19 @@ def build_stage2_orf_command(
             str(case.ensembl_release),
             "--sample-name",
             label,
+            "--skip-errors",
             "--output-fragments",
             frag_tsv,
         ]
-        if artifacts.get("germline_vcf"):
-            cmd.extend(["--germline-vcf", artifacts["germline_vcf"]])
+        if germ_vcf:
+            cmd.extend(["--germline-vcf", germ_vcf])
         if extra.get("all_isoforms", True):
             cmd.append("--all-isoforms")
         return BuiltCommand(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"orf_fragments": frag_tsv, "tsa_output": frag_tsv},
+            required_binaries=("topiary",),
         )
 
     if pid == "varcode+oncoref":
@@ -860,37 +919,51 @@ def build_stage2_orf_command(
             str(case.ensembl_release),
             "--sample-name",
             label,
+            "--skip-errors",
             "--output-fragments",
             frag_tsv,
         ]
         if effective_cancer:
             cmd.extend(["--cancer-type", effective_cancer])
-        if artifacts.get("germline_vcf"):
-            cmd.extend(["--germline-vcf", artifacts["germline_vcf"]])
+        if germ_vcf:
+            cmd.extend(["--germline-vcf", germ_vcf])
         return BuiltCommand(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"orf_fragments": frag_tsv, "tsa_output": frag_tsv},
+            required_binaries=("topiary",),
         )
 
     if pid == "isovar":
         isovar_csv = str(step_out / f"{label}_isovar.csv")
-        isovar_fa = str(step_out / f"{label}_isovar.fa")
+        rna_bam = artifacts.get("tumor_rna_bam", "")
         cmd = [
-            "isovar-protein-sequences",
+            "isovar",
+            "protein-sequences",
             "--vcf",
             artifacts.get("somatic_vcf", ""),
             "--bam",
-            artifacts.get("tumor_rna_bam", ""),
+            rna_bam,
             "--genome",
             f"{case.genome}:{case.ensembl_release}",
+            "--skip-errors",
             "--output",
             isovar_csv,
         ]
+        if extra.get("include_svs"):
+            for svp in _sv_vcfs_from_artifacts(artifacts):
+                cmd.extend(["--vcf", svp])
+            if extra.get("include_sv_exploratory_orfs"):
+                cmd.append("--include-sv-exploratory-orfs")
+        if rna_bam.endswith(".cram") and cram_ref:
+            cmd.extend(["--cram-reference", cram_ref])
+        if case.genome_fasta:
+            cmd.extend(["--genome-fasta", case.genome_fasta])
         return BuiltCommand(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
-            outputs={"isovar_csv": isovar_csv, "isovar_fasta": isovar_fa, "tsa_output": isovar_csv},
+            outputs={"isovar_csv": isovar_csv, "tsa_output": isovar_csv},
+            required_binaries=("isovar",),
         )
 
     if pid == "exacto":
@@ -958,6 +1031,7 @@ def build_stage2_orf_command(
                 "orf_fragments": proteoforms_tsv,
                 "tsa_output": proteoforms_tsv,
             },
+            required_binaries=("docker",) if use_docker else ("exacto",),
         )
 
     if pid == "mopepgen":
@@ -978,6 +1052,7 @@ def build_stage2_orf_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"orf_fasta": out_fa, "tsa_output": out_fa},
+            required_binaries=("moPepGen",),
         )
 
     if pid == "ipepgen":
@@ -999,6 +1074,7 @@ def build_stage2_orf_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": out_fa},
+            required_binaries=("docker",),
         )
 
     raise ValueError(f"Unsupported Stage-2 ORF pipeline {pid!r}")
@@ -1027,28 +1103,40 @@ def build_stage3_epitope_command(
     pid = spec.id
     effective_cancer = cancer_type or case.cancer_type
     hla_csv = _hla_csv(case, artifacts)
+    hla_list = _hla_list(case)
+    germ_vcf = artifacts.get("germline_vcf") or case.germline_vcf
+    cram_ref = artifacts.get("cram_reference") or case.cram_reference
     orf_low = orf_method.strip().lower()
 
-    # --- Topiary (orchestrates varcode, varcode+oncoref, isovar, OR external Exacto/LENS/pVACseq) ---
+    # --- Topiary (varcode, varcode+oncoref, isovar [+SV/ncORF], OR external Exacto/LENS/pVACseq) ---
     if pid == "topiary":
         frag_tsv = str(step_out / f"{label}_topiary_fragments.tsv")
-        pred_csv = str(step_out / f"{label}_topiary_predictions.csv")
+        pred_ext = "csv.gz" if extra.get("compress_predictions", True) else "csv"
+        pred_csv = str(step_out / f"{label}_topiary_predictions.{pred_ext}")
         cmd = [
             "topiary",
-            "--mhc-predictor",
+            "--predictor",
             mhc_predictor,
             "--mhc-alleles",
-            hla_csv,
+            *hla_list,
             "--ensembl-release",
             str(case.ensembl_release),
             "--sample-name",
             label,
+            "--skip-errors",
+            "--skip-variant-errors",
             "--output-fragments",
             frag_tsv,
             "--output-csv",
             pred_csv,
             "--include-provenance",
         ]
+        if extra.get("mhc_peptide_lengths"):
+            cmd.extend(["--mhc-peptide-lengths", str(extra["mhc_peptide_lengths"])])
+        if extra.get("percentile_cutoff") is not None:
+            cmd.extend(["--percentile-cutoff", str(extra["percentile_cutoff"])])
+        if extra.get("only_novel_epitopes"):
+            cmd.append("--only-novel-epitopes")
         external = (
             artifacts.get("exacto_tsv")
             or artifacts.get("lens_report")
@@ -1056,35 +1144,52 @@ def build_stage3_epitope_command(
             or artifacts.get("orf_fragments")
         )
         if orf_low in {"exacto", "lens", "pvacseq"} and external:
-            cmd.extend(["--external-input", external, "--external-policy", str(extra.get("external_policy") or "rescore")])
+            cmd.extend(
+                [
+                    "--external-input",
+                    external,
+                    "--external-policy",
+                    str(extra.get("external_policy") or "rescore"),
+                ]
+            )
         elif orf_low == "mopepgen" and artifacts.get("orf_fasta"):
             cmd.extend(["--fasta", artifacts["orf_fasta"]])
         elif orf_low == "isovar":
             if artifacts.get("somatic_vcf"):
                 cmd.extend(["--vcf", artifacts["somatic_vcf"]])
-            if artifacts.get("sv_vcf"):
-                cmd.extend(["--vcf", artifacts["sv_vcf"]])
-            if artifacts.get("tumor_rna_bam"):
-                cmd.extend(["--bam", artifacts["tumor_rna_bam"]])
+            if extra.get("include_svs"):
+                for svp in _sv_vcfs_from_artifacts(artifacts):
+                    cmd.extend(["--vcf", svp])
+            rna_bam = artifacts.get("tumor_rna_bam", "")
+            if rna_bam:
+                cmd.extend(["--bam", rna_bam])
+                if rna_bam.endswith(".cram") and cram_ref:
+                    cmd.extend(["--cram-reference", cram_ref])
             if artifacts.get("normal_rna_bam"):
                 cmd.extend(["--normal-bam", artifacts["normal_rna_bam"]])
-            if artifacts.get("germline_vcf"):
-                cmd.extend(["--germline-vcf", artifacts["germline_vcf"]])
+            if germ_vcf and extra.get("use_germline_vcf", True):
+                cmd.extend(["--germline-vcf", germ_vcf])
             if artifacts.get("fusions_tsv"):
                 cmd.extend(["--fusions", artifacts["fusions_tsv"]])
+            if extra.get("isovar_kinds"):
+                kinds = extra["isovar_kinds"]
+                if isinstance(kinds, str):
+                    kinds = kinds.split(",")
+                cmd.extend(["--isovar-kinds", *[str(k).strip() for k in kinds]])
+            if extra.get("nc_orf_catalog"):
+                cmd.extend(["--nc-orf-catalog", str(extra["nc_orf_catalog"])])
         elif orf_low in {"varcode+oncoref", "oncoref"}:
             if artifacts.get("somatic_vcf"):
                 cmd.extend(["--vcf", artifacts["somatic_vcf"]])
             if effective_cancer:
                 cmd.extend(["--cancer-type", effective_cancer])
-            if artifacts.get("germline_vcf"):
-                cmd.extend(["--germline-vcf", artifacts["germline_vcf"]])
+            if germ_vcf and extra.get("use_germline_vcf", True):
+                cmd.extend(["--germline-vcf", germ_vcf])
         else:
-            # varcode alone (DNA-only) or generic VCF
             if artifacts.get("somatic_vcf"):
                 cmd.extend(["--vcf", artifacts["somatic_vcf"]])
-            if artifacts.get("germline_vcf"):
-                cmd.extend(["--germline-vcf", artifacts["germline_vcf"]])
+            if germ_vcf and extra.get("use_germline_vcf", True):
+                cmd.extend(["--germline-vcf", germ_vcf])
             if extra.get("all_isoforms", True):
                 cmd.append("--all-isoforms")
 
@@ -1096,6 +1201,7 @@ def build_stage3_epitope_command(
                 "topiary_predictions": pred_csv,
                 "tsa_output": frag_tsv,
             },
+            required_binaries=("topiary",),
         )
 
     # --- Vaxrank ---
@@ -1130,9 +1236,10 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": vax_csv, "isovar_csv": iso_csv},
+            required_binaries=("vaxrank",),
         )
 
-    # --- pVACtools (pVACseq / pVACfuse / pVACsplice, Docker or Singularity) ---
+    # --- pVACtools ---
     if pid == "pvactools":
         vcf_in = artifacts.get("vep_vcf") or artifacts.get("somatic_vcf", "")
         image = spec.container_image or "griffithlab/pvactools:5.3.0"
@@ -1151,10 +1258,13 @@ def build_stage3_epitope_command(
         ]
         if profile == "singularity":
             cmd = ["singularity", "exec", f"docker://{image}", *inner]
+            req_bins: tuple[str, ...] = ("singularity",)
         elif profile == "docker":
             cmd = ["docker", "run", "--rm", "-v", f"{out_dir}:{out_dir}", image, *inner]
+            req_bins = ("docker",)
         else:
             cmd = inner
+            req_bins = ("pvacseq",)
         pvac_fa = str(step_out / "MHC_Class_I" / f"{label}.MHC_Class_I.fa")
         pvac_tsv = str(step_out / "MHC_Class_I" / f"{label}.all_epitopes.tsv")
         return BuiltCommand(
@@ -1166,16 +1276,27 @@ def build_stage3_epitope_command(
                 "tsa_output": pvac_fa,
                 "metadata_file": pvac_tsv,
             },
+            required_binaries=req_bins,
         )
 
-    # --- nf-core/epitopeprediction ---
+    # --- nf-core/epitopeprediction (with hardened retry config & canonical CSQ support) ---
     if pid == "nf-core/epitopeprediction":
         sheet_csv = cfg_dir / f"{step_id}_epitopeprediction.csv"
-        vcf_in = artifacts.get("vep_vcf") or artifacts.get("somatic_vcf", "")
+        nf_cfg = cfg_dir / f"{step_id}_nfcore_ep.config"
+        vcf_in = artifacts.get("canon_vep_vcf") or artifacts.get("vep_vcf") or artifacts.get("somatic_vcf", "")
         rows = [
-            "sample,alleles,filename",
-            f"{label},{_hla_semicolon(case)},{vcf_in}",
+            "sample,alleles,mhc_class,filename",
+            f"{label},{_hla_semicolon(case)},I,{vcf_in}",
         ]
+        cfg_txt = (
+            'process {\n'
+            '  withName: ".*EPYTOPE_VARIANT_PREDICTION" {\n'
+            "    maxForks = 4\n"
+            '    errorStrategy = "retry"\n'
+            "    maxRetries = 3\n"
+            "  }\n"
+            "}\n"
+        )
         cmd = [
             "nextflow",
             "run",
@@ -1184,27 +1305,37 @@ def build_stage3_epitope_command(
             str(extra.get("version") or spec.default_version or "3.1.1"),
             "-profile",
             profile,
+            "-c",
+            str(nf_cfg),
             "--input",
             str(sheet_csv),
             "--outdir",
             str(step_out),
             "--genome_reference",
-            case.genome,
+            case.genome.lower(),
             "--tools",
             mhc_predictor,
-            "--min_peptide_length",
+            "--min_peptide_length_classI",
             "8",
-            "--max_peptide_length",
-            "11",
+            "--max_peptide_length_classI",
+            "15",
+            "--fasta_output",
             "-resume",
         ]
         return BuiltCommand(
             command=tuple(cmd),
-            outputs={"tsa_output": str(step_out / "predictions" / f"{label}.tsv")},
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            outputs={
+                "tsa_output": str(step_out / "predictions" / f"{label}.tsv"),
+                "metadata_file": str(step_out / "epytope" / f"{label}.fasta"),
+            },
+            generated_files={
+                f"configs/{sheet_csv.name}": "\n".join(rows) + "\n",
+                f"configs/{nf_cfg.name}": cfg_txt,
+            },
+            required_binaries=("nextflow", "docker" if profile == "docker" else "singularity"),
         )
 
-    # --- ScanNeo2 (Snakemake) ---
+    # --- ScanNeo2 (Snakemake, all 5 tracks + optional custom VCF) ---
     if pid == "scanneo2":
         cfg_path = cfg_dir / f"{step_id}_scanneo2.yaml"
         sample_cfg: dict[str, Any] = {
@@ -1230,6 +1361,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             outputs={"tsa_output": str(step_out / "results" / label / "prioritization" / "mhc-I_neoepitopes_all.txt")},
             generated_files={f"configs/{cfg_path.name}": yaml.safe_dump(cfg_obj, sort_keys=False)},
+            required_binaries=("snakemake",),
         )
 
     # --- SNAF ---
@@ -1249,6 +1381,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": str(step_out / "T_candidates.txt")},
+            required_binaries=("python3",),
         )
 
     # --- MuPeXI / NeoPredPipe / NeoQual-nf / NeoFox ---
@@ -1274,6 +1407,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": str(step_out / f"{label}.mupexi.fa")},
+            required_binaries=("docker",),
         )
 
     if pid == "neopredpipe":
@@ -1298,6 +1432,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": str(step_out / f"{label}.neoantigens.fa")},
+            required_binaries=("docker",),
         )
 
     if pid == "neoqual-nf":
@@ -1318,6 +1453,7 @@ def build_stage3_epitope_command(
         return BuiltCommand(
             command=tuple(cmd),
             outputs={"tsa_output": str(step_out / f"{label}.neoqual.fa")},
+            required_binaries=("nextflow",),
         )
 
     if pid == "neofox":
@@ -1334,6 +1470,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": str(step_out / f"{label}.neofox.tsv")},
+            required_binaries=("neofox",),
         )
 
     raise ValueError(f"Unsupported Stage-3 epitope pipeline {pid!r}")
@@ -1342,13 +1479,18 @@ def build_stage3_epitope_command(
 def build_tsamerge_command(
     *,
     case: PatientCase,
+    experiment: ExperimentSpec | None = None,
     runs_json_path: Path,
     out_dir: Path,
     preset: str = "mutant-only",
     extra_args: Sequence[str] = (),
 ) -> BuiltCommand:
-    """Build the Stage-4 ``tsamerge merge --runs ...`` finalization command."""
+    """Build the Stage-4 ``tsamerge merge --runs ...`` + ``compare-runs`` finalization command."""
     merge_out = out_dir / "tsamerge"
+    exp = experiment or ExperimentSpec(tsamerge_preset=preset, tsamerge_extra_args=tuple(extra_args))
+    eff_preset = exp.tsamerge_preset or preset
+    releases = [str(r) for r in (case.ensembl_releases or (case.ensembl_release,))]
+
     cmd = [
         "tsamerge",
         "merge",
@@ -1359,24 +1501,74 @@ def build_tsamerge_command(
         "--output-dir",
         str(merge_out),
         "--preset",
-        preset,
+        eff_preset,
         "--ensembl-release",
-        str(case.ensembl_release),
+        *releases,
+        "--wt-action",
+        exp.tsamerge_wt_action,
         "--extract-peptides",
+        "--min-peptide-length",
+        "8",
+        "--max-peptide-length",
+        "15",
+        "--filter-proteins-with-peptides",
     ]
+    if exp.tsamerge_il_indistinguishable:
+        cmd.append("--il-indistinguishable")
+    if case.germline_vcf:
+        cmd.extend(["--germline-vcf", case.germline_vcf, "--germline-action", exp.tsamerge_germline_action])
+    if case.germline_sv_vcf:
+        cmd.extend(["--germline-sv-vcf", case.germline_sv_vcf])
+    if case.germline_cache_fasta:
+        cmd.extend(["--germline-cache-fasta", case.germline_cache_fasta])
     if case.hla_alleles:
-        cmd.extend(["--alleles", ",".join(case.hla_alleles), "--mhcflurry"])
+        cmd.extend(["--alleles", *case.hla_alleles])
+        if exp.tsamerge_score_mhcflurry:
+            cmd.append("--score-mhcflurry")
+        if exp.tsamerge_score_netmhcpan:
+            cmd.append("--score-netmhcpan")
+            if case.netmhcpan_bin:
+                cmd.extend(["--netmhcpan-bin", case.netmhcpan_bin])
+        cmd.extend(["--selection-mode", exp.tsamerge_selection_mode])
+    if case.score_cache:
+        cmd.extend(["--score-cache", case.score_cache])
+    if exp.tsamerge_pdf_report:
+        cmd.append("--pdf-report")
+    cmd.extend(exp.tsamerge_extra_args)
     cmd.extend(extra_args)
+
+    compare_out = merge_out / "comparison"
+    compare_cmd = [
+        "tsamerge",
+        "compare-runs",
+        "--input",
+        str(merge_out),
+        "--runs",
+        str(merge_out / f"{case.sample_id}_runs.tsv"),
+        "--output-dir",
+        str(compare_out),
+    ]
+    outputs = {
+        "tsamerge_dir": str(merge_out),
+        "clean_peptides_tsv": str(merge_out / f"{case.sample_id}_clean_peptides.tsv"),
+        "clean_proteins_tsv": str(merge_out / f"{case.sample_id}_clean_proteins.tsv"),
+        "clean_peptides_fasta": str(merge_out / f"{case.sample_id}_clean_peptides.fasta"),
+        "clean_proteins_fasta": str(merge_out / f"{case.sample_id}_clean_nonredundant_proteins.fasta"),
+        "runs_tsv": str(merge_out / f"{case.sample_id}_runs.tsv"),
+        "runs_json": str(merge_out / f"{case.sample_id}_runs.json"),
+        "peptide_run_links_tsv": str(merge_out / "audit" / f"{case.sample_id}_peptide_run_links.tsv"),
+    }
+    if exp.tsamerge_pdf_report:
+        outputs["pdf_report"] = str(merge_out / f"{case.sample_id}_report.pdf")
     return BuiltCommand(
         command=tuple(cmd),
-        shell_lines=(f"mkdir -p {shlex.quote(str(merge_out))}", shlex.join(cmd)),
-        outputs={
-            "tsamerge_dir": str(merge_out),
-            "clean_peptides_tsv": str(merge_out / f"{case.sample_id}_clean_peptides.tsv"),
-            "clean_proteins_tsv": str(merge_out / f"{case.sample_id}_clean_proteins.tsv"),
-            "runs_tsv": str(merge_out / f"{case.sample_id}_runs.tsv"),
-            "runs_json": str(merge_out / f"{case.sample_id}_runs.json"),
-        },
+        shell_lines=(
+            f"mkdir -p {shlex.quote(str(merge_out))}",
+            shlex.join(cmd),
+            shlex.join(compare_cmd),
+        ),
+        outputs=outputs,
+        required_binaries=("tsamerge",),
     )
 
 

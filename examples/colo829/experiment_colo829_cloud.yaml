@@ -1,0 +1,38 @@
+# Full raw-reads-to-TSA cloud/HPC COLO829 superset (PacBio HiFi + Illumina WES/WGS + Kinnex/Illumina RNA)
+# Demonstrates schedule, critical path, wave concurrency, and USD budget estimation across cloud backends.
+name: colo829_full_cloud_superset
+profile: singularity
+mhc_predictor: mhcflurry
+include_precomputed_tsa: false
+run_tsamerge: true
+
+compute:
+  target: gcp-c3-standard-16
+  max_parallel: 6
+  budget_usd: 45.0
+  continue_on_error: true
+  allow_partial_merge: true
+
+matrix:
+  timepoint_groups:
+    - [T0]
+  sequencing_groups:
+    - [ILMN]
+    - [PacBio]
+    - [ILMN, PacBio]
+  native_tsa_pipelines:
+    - lens
+    - nextneopi
+    - nf-core/oncoanalyser
+  genomics:
+    - magnetar
+    - immunonx
+    - nexus
+    - nf-core/pacsomatic
+  orf_methods:
+    - varcode
+    - varcode+oncoref
+    - isovar
+    - exacto
+  epitope_methods:
+    - topiary

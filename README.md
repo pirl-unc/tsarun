@@ -66,9 +66,14 @@ tsarun plan \
   --native-tsa lens --native-tsa nextneopi \
   -o ./out_inline
 
-# Execute locally with output caching/resume, or emit/submit via runplz:
-tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend local
-tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm
+# Execute locally with wave concurrency, live monitoring, and forensic QC report:
+tsarun doctor
+tsarun preflight --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
+tsarun schedule --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
+tsarun run --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml -o ./runs/colo829 --backend local --max-parallel 3 --allow-partial-merge
+tsarun monitor ./runs/colo829 --serve --port 8765
+tsarun report ./runs/colo829
+tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm --budget-usd 45.0
 ```
 
 See [docs/pipeline_catalog.md](docs/pipeline_catalog.md) for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
