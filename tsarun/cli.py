@@ -15,9 +15,23 @@ from .catalog import PipelineSpec, get_pipeline, list_pipelines
 from .monitor import serve_dashboard
 from .planner import plan_experiment
 from .preflight import run_doctor, run_preflight
+from .prioritize import (
+    PRIORITIZATION_PRESETS,
+    CheckpointedPredictorRunner,
+    build_prioritization_sweep_reports,
+    score_and_prioritize_candidates,
+)
+from .rna import (
+    RNA_FILTER_PRESETS,
+    VALID_ONCOREF_QUANTILES,
+    load_tsv_records,
+    run_rna_harmonization,
+    write_tsv_records,
+)
 from .runners import execute_local, execute_runplz, write_script_bundle
 from .schedule import COMPUTE_TARGETS, build_compute_schedule
 from .schema import ExperimentSpec, PatientCase, normalize_sequencing, normalize_timepoints
+from .select import SELECTION_STRATEGIES, run_panel_selection
 from .site import VALID_RUNPLZ_TARGETS, SiteConfig
 from .sniff import sniff_cached_outputs
 
@@ -377,6 +391,150 @@ def _cmd_sniff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_truth_peptides(path: str | None) -> list[str] | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"MS truth file not found: {p}")
+    lines = [ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip() and not ln.startswith("#")]
+    if not lines:
+        return []
+    if "\t" in lines[0] or "," in lines[0]:
+        recs = load_tsv_records(p)
+        return [
+            str(r.get("peptide") or r.get("sequence") or "").strip().upper()
+            for r in recs
+            if str(r.get("peptide") or r.get("sequence") or "").strip()
+        ]
+    return [ln.split()[0].upper() for ln in lines if ln.upper() != "PEPTIDE"]
+
+
+def _cmd_rna_harmonize(args: argparse.Namespace) -> int:
+    out_tsv, cal_json, cal = run_rna_harmonization(
+        args.candidates,
+        args.output_dir,
+        sample_id=args.sample_id or "",
+        cancer_type=args.cancer_type or "",
+        gene_tpm_tsv=args.gene_tpm or None,
+        oncoref_tsv=args.oncoref_tsv or None,
+        flagstat_path=args.flagstat or None,
+        proteins_tsv=args.proteins or None,
+        flank_length=args.flank_length,
+    )
+    payload = {
+        "harmonized_tsv": str(out_tsv),
+        "calibration_json": str(cal_json),
+        "calibration": cal.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Harmonized TSV:   {out_tsv}")
+        print(f"Calibration JSON: {cal_json}")
+        print(
+            f"Loci calibrated:  {cal.n_calibrated_loci} | "
+            f"median_reads_per_tpm={cal.to_dict()['median_reads_per_tpm']} | "
+            f"alt_reads>1 equiv alt_TPM={cal.to_dict()['alt_reads_gt1_equiv_alt_tpm']}"
+        )
+    return 0
+
+
+def _cmd_prioritize(args: argparse.Namespace) -> int:
+    rows = load_tsv_records(args.candidates)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sample_id = args.sample_id or Path(args.candidates).name.split(".")[0]
+    alleles = [tok.strip() for tok in (args.alleles or "").split(",") if tok.strip()]
+
+    predictor_status: dict[str, str] = {}
+    if not args.skip_scoring:
+        tier_a = [t.strip() for t in (args.tier_a or "").split(",") if t.strip()]
+        tier_b = [t.strip() for t in (args.tier_b or "").split(",") if t.strip()]
+        heavy = [t.strip() for t in (args.heavy or "").split(",") if t.strip()]
+        if tier_a or tier_b or heavy:
+            cache_dir = Path(args.cache_dir) if args.cache_dir else (out_dir / "predictor_cache")
+            runner = CheckpointedPredictorRunner(cache_dir, min_cleavage_c_flank=args.min_cleavage_c_flank)
+            rows, predictor_status = runner.run_two_tier_sweep(
+                rows,
+                alleles,
+                tier_a_predictors=tier_a,
+                tier_b_predictors=tier_b,
+                heavy_predictors=heavy,
+                tier_b_screen_pct=args.tier_b_screen_pct,
+                heavy_screen_pct=args.heavy_screen_pct,
+            )
+
+    ranked = score_and_prioritize_candidates(
+        rows,
+        preset=args.preset,
+        rna_gate=args.rna_gate,
+        min_alt_tpm=args.min_alt_tpm,
+        min_gene_tpm=args.min_gene_tpm,
+        oncoref_quantile=args.oncoref_quantile,
+        oncoref_min_tpm=args.oncoref_min_tpm,
+        include_immunogenicity_tier=bool(args.include_immunogenicity_tier),
+    )
+    out_tsv = write_tsv_records(ranked, out_dir / f"{sample_id}_prioritized.tsv")
+    ms_truth = _load_truth_peptides(args.ms_truth)
+    reports = build_prioritization_sweep_reports(ranked, ms_truth_peptides=ms_truth, out_dir=out_dir)
+
+    summary = {
+        "sample_id": sample_id,
+        "n_candidates": len(ranked),
+        "n_pass_rna_gate": sum(1 for r in ranked if r.get("pass_rna_gate")),
+        "n_pass_practical_100pct": sum(1 for r in ranked if r.get("pass_practical_100pct")),
+        "prioritized_tsv": str(out_tsv),
+        "predictor_status": predictor_status,
+        "reports": sorted(k for k, v in reports.items() if v),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"Prioritized TSV:  {out_tsv} ({len(ranked)} candidates)")
+        print(f"Pass RNA gate:    {summary['n_pass_rna_gate']}")
+        print(f"Pass practical:   {summary['n_pass_practical_100pct']}")
+        print(f"Sweep reports:    {', '.join(summary['reports'])}")
+    return 0
+
+
+def _cmd_select(args: argparse.Namespace) -> int:
+    budgets = [int(tok.strip()) for tok in args.budgets.split(",") if tok.strip()]
+    alleles = [tok.strip() for tok in (args.alleles or "").split(",") if tok.strip()]
+    ms_truth = _load_truth_peptides(args.ms_truth)
+    results = run_panel_selection(
+        args.candidates,
+        args.output_dir,
+        budgets=budgets,
+        strategy=args.strategy,
+        alleles=alleles,
+        per_allele_tsv=args.per_allele_scores or None,
+        score_column=args.score_column,
+        max_per_mutation=args.max_per_mutation,
+        nonsnv_quota=args.nonsnv_quota,
+        ms_truth_peptides=ms_truth,
+    )
+    payload = {
+        str(k): {
+            "tsv": str(tsv_p),
+            "fasta": str(fa_p),
+            "scorecard_json": str(sc_p),
+            "scorecard": sc.to_dict(),
+        }
+        for k, (tsv_p, fa_p, sc_p, sc) in results.items()
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for k, (tsv_p, fa_p, _sc_p, sc) in results.items():
+            print(
+                f"K={k} [{sc.strategy}]: {sc.n_selected} peptides, {sc.unique_mutations} unique muts, "
+                f"H_HLA={sc.allele_entropy_bits:.2f} bits (min {sc.min_peptides_per_allele}/allele), "
+                f"non-SNV={sc.nonsnv_fraction:.1%} -> {tsv_p} / {fa_p}"
+            )
+    return 0
+
+
 def _add_plan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--case", required=True, help="Patient/case manifest YAML or JSON")
     p.add_argument("--experiment", help="Experiment YAML/JSON (optional if passing inline flags)")
@@ -485,6 +643,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_sniff.add_argument("--format", choices=("table", "markdown", "json"), default="table")
     p_sniff.add_argument("--json", action="store_true", help="Alias for --format json")
 
+    p_rna = sub.add_parser(
+        "rna-harmonize",
+        help="Calibrate empirical RNA reads/TPM, annotate alt_TPM & OncoRef quantiles, and extend flanks",
+    )
+    p_rna.add_argument("--candidates", required=True, help="Unfiltered candidate peptides TSV(.gz)")
+    p_rna.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p_rna.add_argument("--sample-id", default="", help="Sample identifier prefix")
+    p_rna.add_argument("--cancer-type", default="", help="Cancer type code for OncoRef reference quantiles")
+    p_rna.add_argument("--gene-tpm", default="", help="Optional bulk gene TPM TSV")
+    p_rna.add_argument("--oncoref-tsv", default="", help="Optional local OncoRef quantile TSV")
+    p_rna.add_argument("--flagstat", default="", help="Optional samtools flagstat QC output")
+    p_rna.add_argument("--proteins", default="", help="Optional clean_proteins.tsv for 15-aa flank extension")
+    p_rna.add_argument("--flank-length", type=int, default=15, help="Target N/C flank length (default: 15)")
+    p_rna.add_argument("--json", action="store_true")
+
+    p_prio = sub.add_parser(
+        "prioritize",
+        help="Run two-tier checkpointed mhctools scoring and decoupled prioritization sweep",
+    )
+    p_prio.add_argument("--candidates", required=True, help="Harmonized candidate peptides TSV(.gz)")
+    p_prio.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p_prio.add_argument("--sample-id", default="", help="Sample identifier prefix")
+    p_prio.add_argument("--alleles", default="", help="Comma-separated patient MHC alleles")
+    p_prio.add_argument("--preset", choices=PRIORITIZATION_PRESETS, default="practical_100pct")
+    p_prio.add_argument("--rna-gate", choices=RNA_FILTER_PRESETS, default="patient_alt_tpm_025")
+    p_prio.add_argument("--min-alt-tpm", type=float, default=0.25)
+    p_prio.add_argument("--min-gene-tpm", type=float, default=0.0)
+    p_prio.add_argument("--oncoref-quantile", choices=VALID_ONCOREF_QUANTILES, default="p80")
+    p_prio.add_argument("--oncoref-min-tpm", type=float, default=2.0)
+    p_prio.add_argument("--tier-a", default="", help="Comma-separated Tier-A predictors to score")
+    p_prio.add_argument("--tier-b", default="", help="Comma-separated Tier-B predictors to score")
+    p_prio.add_argument("--heavy", default="", help="Comma-separated heavy neural predictors to score")
+    p_prio.add_argument("--tier-b-screen-pct", type=float, default=3.0)
+    p_prio.add_argument("--heavy-screen-pct", type=float, default=1.0)
+    p_prio.add_argument("--min-cleavage-c-flank", type=int, default=3)
+    p_prio.add_argument("--include-immunogenicity-tier", action="store_true")
+    p_prio.add_argument("--skip-scoring", action="store_true", help="Rank pre-scored candidate table directly")
+    p_prio.add_argument("--cache-dir", default="", help="Per-predictor checkpoint cache directory")
+    p_prio.add_argument("--ms-truth", default="", help="Optional MS-verified truth peptide list/TSV")
+    p_prio.add_argument("--json", action="store_true")
+
+    p_sel = sub.add_parser(
+        "select",
+        help="Select fixed-budget neoantigen panel(s) using greedy coverage strategies",
+    )
+    p_sel.add_argument("--candidates", required=True, help="Prioritized candidate peptides TSV(.gz)")
+    p_sel.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p_sel.add_argument("--strategy", choices=SELECTION_STRATEGIES, default="submodular_coverage")
+    p_sel.add_argument("--budgets", default="50", help="Comma-separated panel budgets K (e.g. 20,50,100)")
+    p_sel.add_argument("--alleles", default="", help="Comma-separated patient MHC alleles")
+    p_sel.add_argument("--per-allele-scores", default="", help="Optional peptide x allele score TSV")
+    p_sel.add_argument("--score-column", default="priority_score")
+    p_sel.add_argument("--max-per-mutation", type=int, default=2)
+    p_sel.add_argument("--nonsnv-quota", type=float, default=0.25)
+    p_sel.add_argument("--ms-truth", default="", help="Optional MS-verified truth peptide list/TSV")
+    p_sel.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -511,6 +726,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_report(args)
     if args.command == "sniff":
         return _cmd_sniff(args)
+    if args.command == "rna-harmonize":
+        return _cmd_rna_harmonize(args)
+    if args.command == "prioritize":
+        return _cmd_prioritize(args)
+    if args.command == "select":
+        return _cmd_select(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

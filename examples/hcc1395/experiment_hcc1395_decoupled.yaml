@@ -1,0 +1,85 @@
+# Decoupled HCC1395 triple-modality sequence-discovery vs prioritization benchmark (Issue #7)
+name: hcc1395_decoupled_benchmark
+profile: local
+mhc_predictor: mhcflurry
+include_precomputed_tsa: true
+run_tsamerge: true
+
+benchmark:
+  mode: decoupled
+
+topiary:
+  output_mode: fragments
+
+tsamerge:
+  preset: mutant-only
+  wt_action: filter
+  il_indistinguishable: true
+  germline_action: mark
+  score_mhcflurry: true
+  score_netmhcpan: false
+  selection_mode: union
+  keep_all_peptides: true
+  flank_length: 15
+  pdf_report: true
+  strict_provenance: true
+
+prioritization:
+  preset: gated_multi_el_rna
+  rna_gate: patient_alt_tpm_025
+  min_alt_tpm: 0.25
+  min_gene_tpm: 5.0
+  oncoref_quantile: p80
+  oncoref_min_tpm: 2.0
+  tier_b_screen_pct: 3.0
+  heavy_predictors: [bigmhc_el, caphla_el]
+  heavy_screen_pct: 1.0
+  include_immunogenicity_tier: false
+  min_cleavage_c_flank: 3
+
+selection:
+  strategy: submodular_coverage
+  budgets: [20, 50, 100]
+  max_per_mutation: 2
+  nonsnv_quota: 0.25
+
+tracks:
+  - run_id: immunonx_ilmn_varcode_fragments_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2
+    genomics: immunoNX
+    orf_method: varcode
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false
+
+  - run_id: immunonx_ilmn_isovar_fragments_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false
+
+  - run_id: immunonx_pacbio_isovar_fragments_t0
+    timepoints: [T0]
+    sequencing: [PacBio]
+    data_source: SEQC2+SRA_SRR28000130
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false
+
+  - run_id: immunonx_ont_isovar_fragments_t0
+    timepoints: [T0]
+    sequencing: [ONT]
+    data_source: SEQC2+SRA_SRR23456709
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false

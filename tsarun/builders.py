@@ -19,7 +19,14 @@ from typing import Any
 import yaml
 
 from .catalog import PipelineSpec
-from .schema import ExperimentSpec, PatientCase, SequencingDataset, format_plus
+from .schema import (
+    ExperimentSpec,
+    PatientCase,
+    PrioritizationSpec,
+    SelectionSpec,
+    SequencingDataset,
+    format_plus,
+)
 from .site import (
     SiteConfig,
     build_magnetar_runtime_profile,
@@ -2580,13 +2587,17 @@ def build_tsamerge_command(
         cmd.extend(["--alleles", *case.hla_alleles])
         if exp.tsamerge_score_mhcflurry:
             cmd.append("--score-mhcflurry")
+            if exp.tsamerge_flank_length > 0:
+                cmd.append("--mhcflurry-use-flanks")
         if exp.tsamerge_score_netmhcpan:
             cmd.append("--score-netmhcpan")
             if case.netmhcpan_bin:
                 cmd.extend(["--netmhcpan-bin", case.netmhcpan_bin])
         cmd.extend(["--selection-mode", exp.tsamerge_selection_mode])
-        if exp.tsamerge_keep_all_peptides:
+        if exp.tsamerge_keep_all_peptides or exp.benchmark_mode == "decoupled":
             cmd.append("--keep-all-peptides")
+    elif exp.tsamerge_keep_all_peptides or exp.benchmark_mode == "decoupled":
+        cmd.append("--keep-all-peptides")
     if case.score_cache:
         cmd.extend(["--score-cache", case.score_cache])
     if exp.tsamerge_pdf_report:
@@ -2704,6 +2715,174 @@ def build_verify_ms_command(
         },
         env=py_env,
         required_binaries=("tsamerge",),
+    )
+
+
+def build_rna_harmonize_command(
+    *,
+    case: PatientCase,
+    candidates_tsv: str,
+    proteins_tsv: str = "",
+    out_dir: Path,
+    flank_length: int = 15,
+    prioritization: PrioritizationSpec | None = None,
+    site: SiteConfig | None = None,
+) -> BuiltCommand:
+    """Build Stage-4a ``tsarun rna-harmonize`` command extending flanks and calibrating RNA/OncoRef."""
+    rna_out = out_dir / "rna_harmonized"
+    py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
+    cmd = [
+        py_bin,
+        "-m",
+        "tsarun",
+        "rna-harmonize",
+        "--candidates",
+        candidates_tsv,
+        "--sample-id",
+        case.sample_id,
+        "--flank-length",
+        str(flank_length),
+        "-o",
+        str(rna_out),
+    ]
+    if case.cancer_type:
+        cmd.extend(["--cancer-type", case.cancer_type])
+    if proteins_tsv:
+        cmd.extend(["--proteins", proteins_tsv])
+    if prioritization is not None:
+        if prioritization.gene_tpm_tsv:
+            cmd.extend(["--gene-tpm", prioritization.gene_tpm_tsv])
+        if prioritization.oncoref_tsv:
+            cmd.extend(["--oncoref-tsv", prioritization.oncoref_tsv])
+        if prioritization.flagstat_file:
+            cmd.extend(["--flagstat", prioritization.flagstat_file])
+    return BuiltCommand(
+        command=tuple(cmd),
+        shell_lines=(f"mkdir -p {shlex.quote(str(rna_out))}", shlex.join(cmd)),
+        outputs={
+            "rna_harmonized_tsv": str(rna_out / f"{case.sample_id}_rna_harmonized.tsv"),
+            "rna_calibration_json": str(rna_out / "rna_library_calibration.json"),
+        },
+        required_binaries=(),
+    )
+
+
+def build_prioritize_command(
+    *,
+    case: PatientCase,
+    candidates_tsv: str,
+    prioritization: PrioritizationSpec,
+    out_dir: Path,
+    site: SiteConfig | None = None,
+) -> BuiltCommand:
+    """Build Stage-4b ``tsarun prioritize`` checkpointed multi-predictor sweep command."""
+    prio_out = out_dir / "prioritize"
+    cache_dir = prioritization.cache_dir or str(prio_out / "predictor_cache")
+    py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
+    cmd = [
+        py_bin,
+        "-m",
+        "tsarun",
+        "prioritize",
+        "--candidates",
+        candidates_tsv,
+        "--sample-id",
+        case.sample_id,
+        "--preset",
+        prioritization.preset,
+        "--rna-gate",
+        prioritization.rna_gate,
+        "--min-alt-tpm",
+        str(prioritization.min_alt_tpm),
+        "--min-gene-tpm",
+        str(prioritization.min_gene_tpm),
+        "--oncoref-quantile",
+        prioritization.oncoref_quantile,
+        "--oncoref-min-tpm",
+        str(prioritization.oncoref_min_tpm),
+        "--tier-b-screen-pct",
+        str(prioritization.tier_b_screen_pct),
+        "--heavy-screen-pct",
+        str(prioritization.heavy_screen_pct),
+        "--min-cleavage-c-flank",
+        str(prioritization.min_cleavage_c_flank),
+        "--cache-dir",
+        cache_dir,
+        "-o",
+        str(prio_out),
+    ]
+    if case.hla_alleles:
+        cmd.extend(["--alleles", ",".join(case.hla_alleles)])
+    if prioritization.tier_a_predictors:
+        cmd.extend(["--tier-a", ",".join(prioritization.tier_a_predictors)])
+    if prioritization.tier_b_predictors:
+        cmd.extend(["--tier-b", ",".join(prioritization.tier_b_predictors)])
+    if prioritization.heavy_predictors:
+        cmd.extend(["--heavy", ",".join(prioritization.heavy_predictors)])
+    if prioritization.include_immunogenicity_tier:
+        cmd.append("--include-immunogenicity-tier")
+    if prioritization.ms_truth_file:
+        cmd.extend(["--ms-truth", prioritization.ms_truth_file])
+    return BuiltCommand(
+        command=tuple(cmd),
+        shell_lines=(f"mkdir -p {shlex.quote(str(prio_out))}", shlex.join(cmd)),
+        outputs={
+            "prioritized_tsv": str(prio_out / f"{case.sample_id}_prioritized.tsv"),
+            "part1_sequence_tsv": str(prio_out / "part1_sequence_identification.tsv"),
+            "part2_threshold_matrix_tsv": str(prio_out / "part2_threshold_matrix.tsv"),
+            "part2_threshold_sensitivity_tsv": str(prio_out / "part2_threshold_sensitivity.tsv"),
+        },
+        required_binaries=(),
+    )
+
+
+def build_select_command(
+    *,
+    case: PatientCase,
+    candidates_tsv: str,
+    selection: SelectionSpec,
+    out_dir: Path,
+    ms_truth_file: str = "",
+    site: SiteConfig | None = None,
+) -> BuiltCommand:
+    """Build Stage-4c ``tsarun select`` greedy panel selection command."""
+    sel_out = out_dir / "selected_panels"
+    py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
+    cmd = [
+        py_bin,
+        "-m",
+        "tsarun",
+        "select",
+        "--candidates",
+        candidates_tsv,
+        "--strategy",
+        selection.strategy,
+        "--budgets",
+        ",".join(str(b) for b in selection.budgets),
+        "--max-per-mutation",
+        str(selection.max_per_mutation),
+        "--nonsnv-quota",
+        str(selection.nonsnv_quota),
+        "--score-column",
+        selection.score_column,
+        "-o",
+        str(sel_out),
+    ]
+    if case.hla_alleles:
+        cmd.extend(["--alleles", ",".join(case.hla_alleles)])
+    if ms_truth_file:
+        cmd.extend(["--ms-truth", ms_truth_file])
+    outputs: dict[str, str] = {"selected_panels_dir": str(sel_out)}
+    for k in selection.budgets:
+        prefix = f"panel_{selection.strategy}_K{k}"
+        outputs[f"panel_k{k}_tsv"] = str(sel_out / f"{prefix}.tsv")
+        outputs[f"panel_k{k}_fasta"] = str(sel_out / f"{prefix}.fasta")
+        outputs[f"panel_k{k}_scorecard_json"] = str(sel_out / f"{prefix}_scorecard.json")
+    return BuiltCommand(
+        command=tuple(cmd),
+        shell_lines=(f"mkdir -p {shlex.quote(str(sel_out))}", shlex.join(cmd)),
+        outputs=outputs,
+        required_binaries=(),
     )
 
 
