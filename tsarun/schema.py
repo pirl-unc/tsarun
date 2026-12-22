@@ -592,6 +592,9 @@ class PatientCase:
     germline_cache_fasta: str = ""
     netmhcpan_bin: str = ""
     score_cache: str = ""
+    ms_results: str = ""
+    ms_sheet: str = ""
+    ms_raw_files: tuple[str, ...] = ()
     normal_datasets: tuple[SequencingDataset, ...] = ()
     timepoints: dict[str, TimepointData] = field(default_factory=dict)
     joint_artifacts: dict[tuple[str, ...], tuple[MaterializedArtifacts, ...]] = field(default_factory=dict)
@@ -710,9 +713,13 @@ class PatientCase:
             ("germline_vcf", self.germline_vcf),
             ("germline_sv_vcf", self.germline_sv_vcf),
             ("germline_cache_fasta", self.germline_cache_fasta),
+            ("ms_results", self.ms_results),
         ):
             if val:
                 refs.append((label, val))
+        for idx, ms_p in enumerate(self.ms_raw_files, 1):
+            if ms_p:
+                refs.append((f"ms_raw_file_{idx}", ms_p))
         for ds in self.normal_datasets:
             for k in ("reads_1", "reads_2", "bam", "bai", "cram"):
                 v = getattr(ds, k)
@@ -794,6 +801,9 @@ class PatientCase:
             germline_cache_fasta=str(data.get("germline_cache_fasta") or ""),
             netmhcpan_bin=str(data.get("netmhcpan_bin") or ""),
             score_cache=str(data.get("score_cache") or ""),
+            ms_results=str(data.get("ms_results") or ""),
+            ms_sheet=str(data.get("ms_sheet") or ""),
+            ms_raw_files=_str_tuple(data.get("ms_raw_files")),
             normal_datasets=tuple(normal_ds),
             timepoints=tp_map,
             joint_artifacts=joint_map,
@@ -876,6 +886,9 @@ class PatientCase:
             germline_cache_fasta=self.germline_cache_fasta,
             netmhcpan_bin=self.netmhcpan_bin,
             score_cache=self.score_cache,
+            ms_results=self.ms_results,
+            ms_sheet=self.ms_sheet,
+            ms_raw_files=self.ms_raw_files,
             normal_datasets=self.normal_datasets,
             timepoints=self.timepoints,
             joint_artifacts=self.joint_artifacts,
@@ -1044,10 +1057,14 @@ class PatientCase:
             "germline_cache_fasta",
             "netmhcpan_bin",
             "score_cache",
+            "ms_results",
+            "ms_sheet",
         ):
             val = getattr(self, k)
             if val:
                 out[k] = val
+        if self.ms_raw_files:
+            out["ms_raw_files"] = list(self.ms_raw_files)
         if self.hla_alleles:
             out["hla_alleles"] = list(self.hla_alleles)
         if self.normal_datasets:
@@ -1165,7 +1182,12 @@ class ExperimentSpec:
     tsamerge_score_netmhcpan: bool = False
     tsamerge_selection_mode: str = "union"
     tsamerge_pdf_report: bool = True
+    tsamerge_strict_provenance: bool = False
     tsamerge_extra_args: tuple[str, ...] = ()
+    ms_search_pipeline: str = ""
+    ms_search_params: dict[str, Any] = field(default_factory=dict)
+    run_verify_ms: bool = False
+    verify_ms_exact_il: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExperimentSpec:
@@ -1186,6 +1208,9 @@ class ExperimentSpec:
         compute: Mapping[str, Any] = raw_compute if isinstance(raw_compute, Mapping) else data
         raw_merge = data.get("tsamerge")
         merge_cfg: Mapping[str, Any] = raw_merge if isinstance(raw_merge, Mapping) else data
+        raw_immuno = data.get("immunopeptidomics")
+        immuno_cfg: Mapping[str, Any] = raw_immuno if isinstance(raw_immuno, Mapping) else data
+        raw_ms_params = immuno_cfg.get("params") or data.get("ms_search_params")
 
         return cls(
             name=str(data.get("name") or "default"),
@@ -1226,7 +1251,16 @@ class ExperimentSpec:
                 merge_cfg.get("selection_mode") or data.get("tsamerge_selection_mode") or "union"
             ),
             tsamerge_pdf_report=bool(merge_cfg.get("pdf_report", data.get("tsamerge_pdf_report", True))),
+            tsamerge_strict_provenance=bool(
+                merge_cfg.get("strict_provenance", data.get("tsamerge_strict_provenance", False))
+            ),
             tsamerge_extra_args=_str_tuple(merge_cfg.get("extra_args") or data.get("tsamerge_extra_args")),
+            ms_search_pipeline=str(
+                immuno_cfg.get("ms_search_pipeline") or data.get("ms_search_pipeline") or ""
+            ),
+            ms_search_params=dict(raw_ms_params) if isinstance(raw_ms_params, Mapping) else {},
+            run_verify_ms=bool(immuno_cfg.get("run_verify_ms", data.get("run_verify_ms", False))),
+            verify_ms_exact_il=bool(immuno_cfg.get("exact_il", data.get("verify_ms_exact_il", False))),
         )
 
     @classmethod

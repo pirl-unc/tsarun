@@ -13,12 +13,15 @@ from typing import Any
 from .builders import (
     BuiltCommand,
     build_canonical_csq_prep_step,
+    build_immunopeptidomics_command,
     build_merge_bam_step,
     build_merge_vcf_step,
+    build_sanitize_lens_prep_step,
     build_stage1_command,
     build_stage2_orf_command,
     build_stage3_epitope_command,
     build_tsamerge_command,
+    build_verify_ms_command,
     format_run_id,
 )
 from .catalog import (
@@ -367,7 +370,18 @@ def _check_case_inputs_for_stage1(
 
 def _infer_expression_source(orf_method: str, cancer_type: str) -> str:
     low = orf_method.strip().lower()
-    if low in {"isovar", "exacto", "lens", "hmftools-neo", "scanneo2", "snaf"}:
+    if low in {
+        "isovar",
+        "exacto",
+        "lens",
+        "hmftools-neo",
+        "scanneo2",
+        "snaf",
+        "pvacfuse",
+        "pvacsplice",
+        "neofuse",
+        "ipepgen",
+    }:
         return "patient_rna"
     if low in {"varcode+oncoref", "oncoref"}:
         return f"oncoref:{cancer_type}" if cancer_type else "oncoref"
@@ -1175,6 +1189,43 @@ class _PlanBuilder:
                 working_arts["canon_vep_vcf"] = prep_step.outputs["canon_vep_vcf"]
                 working_deps = [prep_step.step_id]
 
+        # Automatically sanitize LENS v1.9+ reserved occurrence columns (e.g. candidate_id) before Topiary
+        if (
+            epi_spec.id == "topiary"
+            and orf_spec is not None
+            and orf_spec.id == "lens"
+            and working_arts.get("lens_report")
+            and not working_arts.get("sanitized_lens_report")
+        ):
+            src_lens = working_arts["lens_report"]
+            prep_sid = _slug(f"prep_sanitize_lens_{origin_slug}_{format_plus(tps)}_{format_plus(seq)}")
+            built_lens_prep = build_sanitize_lens_prep_step(
+                step_id=prep_sid,
+                input_lens=src_lens,
+                out_dir=self.out_dir,
+            )
+            lens_prep_step = self._add_step(
+                PlannedStep(
+                    step_id=prep_sid,
+                    stage="prep",
+                    pipeline_id="sanitize-lens-for-topiary",
+                    display_name="Sanitize LENS for Topiary",
+                    engine="python",
+                    timepoints=tps,
+                    sequencing=seq,
+                    depends_on=tuple(dict.fromkeys(working_deps)),
+                    command=built_lens_prep.command,
+                    shell_command=built_lens_prep.shell_command,
+                    input_files={"lens_report": src_lens},
+                    outputs=built_lens_prep.outputs,
+                    required_binaries=built_lens_prep.required_binaries,
+                    resources=ResourceSpec(cpus=1, memory_gb=2, disk_gb=2),
+                    notes="Losslessly rename Topiary-reserved columns (e.g. candidate_id -> lens_candidate_id) in LENS v1.9+ reports.",
+                )
+            )
+            working_arts["sanitized_lens_report"] = lens_prep_step.outputs["sanitized_lens_report"]
+            working_deps = [lens_prep_step.step_id]
+
         orf_label = (
             orf_spec.display_name
             if orf_spec is not None
@@ -1194,13 +1245,15 @@ class _PlanBuilder:
             orf_method=orf_label,
             mhc_predictor=mhc_pred,
             cancer_type=cancer_type,
+            data_source=resolved_src,
+            genomics=gen_display,
             profile=profile,
             params=track.params,
         )
         s3_inputs = {
             k: v
             for k, v in working_arts.items()
-            if k in {"somatic_vcf", "vep_vcf", "canon_vep_vcf", "germline_vcf", "sv_vcf", "tumor_rna_bam", "lens_report", "exacto_tsv", "pvacseq_tsv", "orf_fragments"}
+            if k in {"somatic_vcf", "vep_vcf", "canon_vep_vcf", "germline_vcf", "sv_vcf", "tumor_rna_bam", "lens_report", "sanitized_lens_report", "exacto_tsv", "pvacseq_tsv", "orf_fragments"}
             and v
         }
         stage3_step = self._add_step(
@@ -1238,7 +1291,15 @@ class _PlanBuilder:
             if eff_source_kind:
                 meta["source_kind"] = eff_source_kind
             if epi_spec.id == "topiary":
-                meta["mhc_predictor"] = mhc_pred
+                eff_meta_pred = mhc_pred
+                if (
+                    orf_label.strip().lower() == "lens"
+                    and str(track.params.get("external_policy") or "rescore") == "rescore"
+                    and mhc_pred.strip().lower() == "mhcflurry"
+                    and not track.params.get("allow_flank_predictor")
+                ):
+                    eff_meta_pred = "mhcflurry-affinity"
+                meta["mhc_predictor"] = eff_meta_pred
             if classify_sequencing_modality(seq) != "unspecified":
                 meta["sequencing_modality"] = classify_sequencing_modality(seq)
             self._register_run(
@@ -1393,6 +1454,133 @@ class _PlanBuilder:
                     notes="Stage-4 harmonization, WT subtraction, germline marking, MHC rescoring, and relational provenance export.",
                 )
             )
+
+        # 5. Stage-5 Immunopeptidomics MS Search & post-MS mutant verification / run attribution
+        ms_search_step: PlannedStep | None = None
+        if self.experiment.ms_search_pipeline:
+            if not tsamerge_sid:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method=self.experiment.ms_search_pipeline,
+                    reason="Stage-5 MS search requires a Stage-4 tsamerge custom proteome FASTA",
+                )
+            elif not self.case.ms_raw_files:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method=self.experiment.ms_search_pipeline,
+                    reason="Stage-5 MS search requires PatientCase.ms_raw_files (.mzML/.raw/.d)",
+                )
+            else:
+                ms_spec = get_pipeline(self.experiment.ms_search_pipeline)
+                merge_outputs = self.steps[tsamerge_sid].outputs
+                ms_sid = _slug(f"s5_{ms_spec.id}_{self.case.sample_id}")
+                built_ms = build_immunopeptidomics_command(
+                    ms_spec,
+                    step_id=ms_sid,
+                    case=self.case,
+                    custom_fasta=merge_outputs["clean_proteins_fasta"],
+                    ms_files=self.case.ms_raw_files,
+                    out_dir=self.out_dir,
+                    profile=self.experiment.profile,
+                    params=self.experiment.ms_search_params,
+                )
+                ms_inputs = {
+                    "custom_fasta": merge_outputs["clean_proteins_fasta"],
+                    **{f"ms_raw_{i}": p for i, p in enumerate(self.case.ms_raw_files, 1)},
+                }
+                ms_search_step = self._add_step(
+                    PlannedStep(
+                        step_id=ms_sid,
+                        stage="immunopeptidomics",
+                        pipeline_id=ms_spec.id,
+                        display_name=ms_spec.display_name,
+                        engine=ms_spec.engine,
+                        timepoints=self.steps[tsamerge_sid].timepoints,
+                        sequencing=self.steps[tsamerge_sid].sequencing,
+                        depends_on=(tsamerge_sid,),
+                        command=built_ms.command,
+                        shell_command=built_ms.shell_command,
+                        input_files=ms_inputs,
+                        outputs=built_ms.outputs,
+                        generated_files=built_ms.generated_files,
+                        required_binaries=built_ms.required_binaries,
+                        resources=ms_spec.resources,
+                        container_image=ms_spec.container_image,
+                        repo_url=ms_spec.repo_url,
+                        notes="Stage-5 HLA ligandome MS search against the tsamerge custom non-redundant proteome FASTA.",
+                    )
+                )
+
+        if self.experiment.run_verify_ms:
+            ms_input = (
+                ms_search_step.outputs.get("ms_peptides_tsv", "")
+                if ms_search_step is not None
+                else self.case.ms_results
+            )
+            if not tsamerge_sid:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method="tsamerge-verify-ms",
+                    reason="Stage-5 tsamerge verify-ms requires a Stage-4 tsamerge step",
+                )
+            elif not ms_input:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method="tsamerge-verify-ms",
+                    reason="run_verify_ms=True requires PatientCase.ms_results or Stage-5 ms_search_pipeline + ms_raw_files",
+                )
+            else:
+                merge_outputs = self.steps[tsamerge_sid].outputs
+                verify_sid = _slug(f"s5_verify_ms_{self.case.sample_id}")
+                built_verify = build_verify_ms_command(
+                    case=self.case,
+                    tsamerge_outputs=merge_outputs,
+                    ms_results_path=ms_input,
+                    out_dir=self.out_dir,
+                    ms_sheet="" if ms_search_step is not None else self.case.ms_sheet,
+                    exact_il=self.experiment.verify_ms_exact_il,
+                )
+                verify_deps = (
+                    (tsamerge_sid, ms_search_step.step_id)
+                    if ms_search_step is not None
+                    else (tsamerge_sid,)
+                )
+                self._add_step(
+                    PlannedStep(
+                        step_id=verify_sid,
+                        stage="immunopeptidomics",
+                        pipeline_id="tsamerge-verify-ms",
+                        display_name="tsamerge verify-ms + attribution",
+                        engine="python",
+                        timepoints=self.steps[tsamerge_sid].timepoints,
+                        sequencing=self.steps[tsamerge_sid].sequencing,
+                        depends_on=verify_deps,
+                        command=built_verify.command,
+                        shell_command=built_verify.shell_command,
+                        input_files={
+                            "candidates": merge_outputs["clean_peptides_tsv"],
+                            "runs_tsv": merge_outputs["runs_tsv"],
+                            "ms_results": ms_input,
+                        },
+                        outputs=built_verify.outputs,
+                        required_binaries=built_verify.required_binaries,
+                        resources=ResourceSpec(cpus=4, memory_gb=16, disk_gb=10),
+                        repo_url="https://github.com/pirl-unc/tsamerge",
+                        notes="Stage-5 post-MS mutant-spanning QC, WT isoform artifact filtering, and MS hit attribution back to upstream tsamerge runs.",
+                    )
+                )
 
         return ExecutionPlan(
             sample_id=self.case.sample_id,

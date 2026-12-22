@@ -11,9 +11,10 @@ flowchart LR
     B --> E2E["End-to-End Native TSA\nLENS (RAFT) · nextNEOpi · nf-core/oncoanalyser\nnf-neoant · NeoDisc · pTuneos · EGG · OpenVax"]
     S1 --> S2["Stage 2: ORF / Proteoforms\nvarcode · varcode+oncoref · Isovar · Exacto · moPepGen · iPepGen"]
     S2 --> S3["Stage 3: Epitope Selection\nTopiary · Vaxrank · pVACtools · nf-core/epitopeprediction · ScanNeo2 · SNAF · MuPeXI"]
-    E2E --> M["Stage 4: tsamerge merge --runs runs.json"]
+    E2E --> M["Stage 4: tsamerge merge --runs runs.json --strict-provenance"]
     S2 -. "direct (no Topiary)" .-> M
     S3 --> M
+    M --> S5["Stage 5: Immunopeptidomics\nnf-core/mhcquant · FragPipe · tsamerge verify-ms + run attribution"]
 ```
 
 ## Key Capabilities
@@ -27,7 +28,9 @@ flowchart LR
    - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `NeoFuse`, `INTEGRATE-Neo`, `Seq2Neo`, `ProGeo-neo`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`, and `FragPipe/MSFragger` (headless MS immunopeptidomics feeding `tsamerge verify-ms`).
 2. **Automatic Cross-Wiring & Stage Deduplication:**
    - Run Stage-1 genomics **once** (e.g., `Magnetar` or `nf-core/oncoanalyser` or `Nexus`), then fan out its materialized VCFs, RNA BAMs, fusions, and HLA calls into `varcode`, `varcode+oncoref`, `Isovar`, `Exacto`, `pVACtools`, and `Topiary`.
-   - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id`.
+   - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id` (automatically sanitizing LENS v1.9+ reserved columns like `candidate_id` via `tsarun.prep sanitize-lens-for-topiary`).
+   - Automatically stamps exact installed tool versions and provenance `#key=value` comment headers onto Topiary outputs (`tsarun.prep stamp-provenance-header`), enabling `tsarun sniff` exact version reporting and `tsamerge merge --strict-provenance` contradiction enforcement.
+   - Wires Stage-5 immunopeptidomics MS search (`nf-core/mhcquant`, headless `FragPipe`) and post-MS mutant verification (`tsamerge verify-ms` + `compare-runs` run attribution) directly downstream of Stage-4 `tsamerge`.
 3. **Short-Read, Long-Read, Hybrid & Multi-Timepoint Aware:**
    - First-class handling of `ILMN`, `PacBio`, `ONT`, `ILMN+PacBio`, `ILMN+ONT`, and longitudinal `T0`, `T1`, `T0+T1`.
    - Automatically inserts `samtools merge` for hybrid/joint RNA BAMs, `bcftools concat` for joint multi-timepoint VCFs, and companion RNA aligners (`nf-core/rnaseq`, `wf-transcriptomes`) when pairing DNA-only somatic pipelines with `Isovar` or `Exacto`.
@@ -76,7 +79,8 @@ tsarun plan --case case.yaml --experiment exp.yaml --reuse-cache /path/to/cached
 tsarun doctor
 tsarun preflight --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
 tsarun schedule --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
-tsarun run --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml -o ./runs/colo829 --backend local --max-parallel 3 --allow-partial-merge
+tsarun run --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml -o ./runs/colo829 --backend local --max-parallel 3
+tsarun preflight --case examples/hcc1395/case_hcc1395_local.yaml --experiment examples/hcc1395/experiment_hcc1395_local.yaml
 tsarun monitor ./runs/colo829 --serve --port 8765
 tsarun report ./runs/colo829
 tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm --budget-usd 45.0

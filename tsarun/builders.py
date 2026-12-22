@@ -19,7 +19,6 @@ from typing import Any
 import yaml
 
 from .catalog import PipelineSpec
-from .prep import NEXTNEOPI_50GB_CONFIG
 from .schema import ExperimentSpec, PatientCase, SequencingDataset, format_plus
 
 
@@ -153,6 +152,33 @@ def build_canonical_csq_prep_step(
         command=tuple(cmd),
         shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
         outputs={"canon_vep_vcf": canon_vcf},
+        required_binaries=(),
+    )
+
+
+def build_sanitize_lens_prep_step(
+    *,
+    step_id: str,
+    input_lens: str,
+    out_dir: Path,
+) -> BuiltCommand:
+    """Build LENS v1.9+ column sanitization step for ``topiary --external-input``."""
+    step_out = out_dir / "prep" / step_id
+    sanitized_tsv = str(step_out / "lens_sanitized_for_topiary.tsv")
+    cmd = [
+        sys.executable,
+        "-m",
+        "tsarun.prep",
+        "sanitize-lens-for-topiary",
+        "--input",
+        input_lens,
+        "--output",
+        sanitized_tsv,
+    ]
+    return BuiltCommand(
+        command=tuple(cmd),
+        shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+        outputs={"sanitized_lens_report": sanitized_tsv},
         required_binaries=(),
     )
 
@@ -487,6 +513,8 @@ def build_stage1_command(
 
     # --- nextNEOpi (Nextflow, hardened 50 GB config built-in) ---
     if pid == "nextneopi":
+        from .prep import NEXTNEOPI_50GB_CONFIG
+
         batch_csv = cfg_dir / f"{step_id}_nextneopi.csv"
         hardened_cfg = cfg_dir / f"{step_id}_nextneopi_50gb.config"
         rows = [
@@ -1226,6 +1254,8 @@ def build_stage3_epitope_command(
     orf_method: str = "",
     mhc_predictor: str = "mhcflurry",
     cancer_type: str = "",
+    data_source: str = "",
+    genomics: str = "",
     profile: str = "singularity",
     params: Mapping[str, Any] | None = None,
 ) -> BuiltCommand:
@@ -1247,43 +1277,61 @@ def build_stage3_epitope_command(
         frag_tsv = str(step_out / f"{label}_topiary_fragments.tsv")
         pred_ext = "csv.gz" if extra.get("compress_predictions", True) else "csv"
         pred_csv = str(step_out / f"{label}_topiary_predictions.{pred_ext}")
-        cmd = [
-            "topiary",
-            "--predictor",
-            mhc_predictor,
-            "--mhc-alleles",
-            *hla_list,
-            "--ensembl-release",
-            str(case.ensembl_release),
-            "--sample-name",
-            label,
-            "--skip-errors",
-            "--skip-variant-errors",
-            "--output-fragments",
-            frag_tsv,
-            "--output-csv",
-            pred_csv,
-            "--include-provenance",
-        ]
+        external = (
+            artifacts.get("sanitized_lens_report")
+            or artifacts.get("exacto_tsv")
+            or artifacts.get("lens_report")
+            or artifacts.get("pvacseq_tsv")
+            or artifacts.get("orf_fragments")
+        )
+        is_external = orf_low in {"exacto", "lens", "pvacseq"} and bool(external)
+        external_policy = str(extra.get("external_policy") or "rescore")
+        eff_predictor = mhc_predictor
+        if (
+            orf_low == "lens"
+            and is_external
+            and external_policy == "rescore"
+            and eff_predictor.strip().lower() == "mhcflurry"
+            and not extra.get("allow_flank_predictor")
+        ):
+            # Topiary's io_lens intentionally leaves n_flank/c_flank as NA for ERV/INDEL/CTA/VIRUS rows,
+            # so flank-dependent MHCflurry presentation models fail on mixed-source LENS reports; use
+            # flank-independent mhcflurry-affinity for fresh MHCflurry rescoring across all classes.
+            eff_predictor = "mhcflurry-affinity"
+
+        cmd = ["topiary"]
+        if not (is_external and external_policy == "keep"):
+            cmd.extend(["--predictor", eff_predictor])
+        cmd.extend(
+            [
+                "--mhc-alleles",
+                *hla_list,
+                "--ensembl-release",
+                str(case.ensembl_release),
+                "--sample-name",
+                label,
+                "--skip-errors",
+                "--skip-variant-errors",
+                "--output-fragments",
+                frag_tsv,
+                "--output-csv",
+                pred_csv,
+                "--include-provenance",
+            ]
+        )
         if extra.get("mhc_peptide_lengths"):
             cmd.extend(["--mhc-peptide-lengths", str(extra["mhc_peptide_lengths"])])
         if extra.get("percentile_cutoff") is not None:
             cmd.extend(["--percentile-cutoff", str(extra["percentile_cutoff"])])
         if extra.get("only_novel_epitopes"):
             cmd.append("--only-novel-epitopes")
-        external = (
-            artifacts.get("exacto_tsv")
-            or artifacts.get("lens_report")
-            or artifacts.get("pvacseq_tsv")
-            or artifacts.get("orf_fragments")
-        )
-        if orf_low in {"exacto", "lens", "pvacseq"} and external:
+        if is_external and external:
             cmd.extend(
                 [
                     "--external-input",
                     external,
                     "--external-policy",
-                    str(extra.get("external_policy") or "rescore"),
+                    external_policy,
                 ]
             )
         elif orf_low == "mopepgen" and artifacts.get("orf_fasta"):
@@ -1327,9 +1375,59 @@ def build_stage3_epitope_command(
             if extra.get("all_isoforms", True):
                 cmd.append("--all-isoforms")
 
+        # Stamp exact installed Topiary version + structured provenance headers on emitted tables
+        stamp_common: list[str] = [
+            "--tool-version",
+            "topiary",
+            "--kv",
+            f"tsarun_step_id={step_id}",
+            "--kv",
+            f"orf_method={orf_method or 'varcode'}",
+            "--kv",
+            "epitope_method=Topiary",
+        ]
+        if timepoints:
+            stamp_common.extend(["--kv", f"timepoints={format_plus(timepoints)}"])
+        if sequencing:
+            stamp_common.extend(["--kv", f"sequencing={format_plus(sequencing)}"])
+        if data_source:
+            stamp_common.extend(["--kv", f"data_source={data_source}"])
+        if genomics:
+            stamp_common.extend(["--kv", f"genomics_pipeline={genomics}"])
+        if orf_low in {"varcode+oncoref", "oncoref"} and effective_cancer:
+            stamp_common.extend(["--kv", f"cancer_type={effective_cancer}"])
+
+        stamp_frag_cmd = [
+            sys.executable,
+            "-m",
+            "tsarun.prep",
+            "stamp-provenance-header",
+            "--file",
+            frag_tsv,
+            "--kv",
+            "format=topiary_protein_fragment",
+            *stamp_common,
+        ]
+        stamp_pred_cmd = [
+            sys.executable,
+            "-m",
+            "tsarun.prep",
+            "stamp-provenance-header",
+            "--file",
+            pred_csv,
+            "--kv",
+            "format=topiary_predictions",
+            *stamp_common,
+        ]
+
         return BuiltCommand(
             command=tuple(cmd),
-            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            shell_lines=(
+                f"mkdir -p {shlex.quote(str(step_out))}",
+                shlex.join(cmd),
+                shlex.join(stamp_frag_cmd),
+                f"if [ -f {shlex.quote(pred_csv)} ]; then {shlex.join(stamp_pred_cmd)}; fi",
+            ),
             outputs={
                 "topiary_fragments": frag_tsv,
                 "topiary_predictions": pred_csv,
@@ -1819,6 +1917,8 @@ def build_tsamerge_command(
         cmd.extend(["--score-cache", case.score_cache])
     if exp.tsamerge_pdf_report:
         cmd.append("--pdf-report")
+    if exp.tsamerge_strict_provenance:
+        cmd.append("--strict-provenance")
     cmd.extend(exp.tsamerge_extra_args)
     cmd.extend(extra_args)
 
@@ -1853,6 +1953,69 @@ def build_tsamerge_command(
             shlex.join(compare_cmd),
         ),
         outputs=outputs,
+        required_binaries=("tsamerge",),
+    )
+
+
+def build_verify_ms_command(
+    *,
+    case: PatientCase,
+    tsamerge_outputs: Mapping[str, str],
+    ms_results_path: str,
+    out_dir: Path,
+    ms_sheet: str = "",
+    exact_il: bool = False,
+) -> BuiltCommand:
+    """Build Stage-5 ``tsamerge verify-ms`` + ``compare-runs`` post-MS mutant verification & run attribution."""
+    verify_dir = out_dir / "verify_ms"
+    attrib_dir = verify_dir / "run_attribution"
+    releases = [str(r) for r in (case.ensembl_releases or (case.ensembl_release,))]
+    candidates_tsv = tsamerge_outputs["clean_peptides_tsv"]
+    runs_tsv = tsamerge_outputs["runs_tsv"]
+
+    verify_cmd = [
+        "tsamerge",
+        "verify-ms",
+        "--ms-results",
+        ms_results_path,
+        "--candidates",
+        candidates_tsv,
+        "--ensembl-release",
+        *releases,
+        "--output-dir",
+        str(verify_dir),
+    ]
+    if ms_sheet:
+        verify_cmd.extend(["--sheet", ms_sheet])
+    if exact_il:
+        verify_cmd.append("--exact-il")
+
+    attrib_cmd = [
+        "tsamerge",
+        "compare-runs",
+        "--input",
+        str(verify_dir),
+        "--runs",
+        runs_tsv,
+        "--output-dir",
+        str(attrib_dir),
+    ]
+    return BuiltCommand(
+        command=tuple(verify_cmd),
+        shell_lines=(
+            f"mkdir -p {shlex.quote(str(verify_dir))}",
+            shlex.join(verify_cmd),
+            shlex.join(attrib_cmd),
+        ),
+        outputs={
+            "verify_ms_dir": str(verify_dir),
+            "ms_verified_mutant_peptides_tsv": str(verify_dir / "ms_verified_mutant_peptides.tsv"),
+            "ms_verification_all_custom_tsv": str(verify_dir / "ms_verification_all_custom.tsv"),
+            "ms_excluded_artifacts_tsv": str(verify_dir / "ms_excluded_artifacts.tsv"),
+            "ms_verification_summary_json": str(verify_dir / "ms_verification_summary.json"),
+            "run_attribution_dir": str(attrib_dir),
+            "run_attribution_summary_tsv": str(attrib_dir / "run_comparison_summary.tsv"),
+        },
         required_binaries=("tsamerge",),
     )
 

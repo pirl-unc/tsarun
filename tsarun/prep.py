@@ -4,6 +4,12 @@ Absorbs production preprocessing steps from the COLO829/HCC1395 multi-pipeline b
 without introducing heavyweight dependencies:
 - ``filter-canonical-csq``: filters VEP VCFs to protein-coding canonical/MANE CSQ entries
   so ``nf-core/epitopeprediction`` (epytope) does not fail on non-canonical transcripts.
+- ``sanitize-lens-for-topiary``: renames reserved Topiary occurrence columns (e.g.
+  LENS v1.9+ ``candidate_id`` -> ``lens_candidate_id``) losslessly so ``topiary
+  --external-input`` ingests LENS v1.9+ reports cleanly without column collisions.
+- ``stamp-provenance-header``: atomically prepends ``#key=value`` provenance and exact
+  installed tool version headers (e.g. ``#topiary_version=6.29.0``) to TSV/CSV outputs
+  for airtight ``tsarun sniff`` and ``tsamerge merge --strict-provenance`` round-tripping.
 - ``nextneopi-config``: emits the hardened 50 GB / rootless Singularity Nextflow config
   for ``icbi-lab/nextNEOpi v1.5.0``.
 """
@@ -12,9 +18,34 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import importlib.metadata
+import os
 import sys
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from . import __version__ as _TSARUN_VERSION
+
+TOPIARY_RESERVED_LENS_COLUMNS: frozenset[str] = frozenset(
+    {
+        "candidate_id",
+        "candidate_allele",
+        "candidate_mhc_class",
+        "offset",
+        "predictor_name",
+        "value_unit",
+        "measurement_context",
+        "prediction_mhc_dependence",
+        "prediction_flanks_supplied",
+        "prediction_n_flank_limit",
+        "prediction_c_flank_limit",
+        "software_version",
+        "model_name",
+        "weights_version",
+        "weights_sha256",
+    }
+)
 
 CODING_TERMS: tuple[str, ...] = (
     "missense_variant",
@@ -166,6 +197,136 @@ def filter_canonical_csq(src: str | Path, canon_dst: str | Path, coding_dst: str
     return kept
 
 
+def sanitize_lens_for_topiary(src: str | Path, dst: str | Path) -> tuple[int, list[str]]:
+    """Losslessly rename reserved Topiary occurrence columns in a LENS TSV report.
+
+    LENS v1.9+ reports include columns such as ``candidate_id`` that collide with
+    ``topiary.peptide_occurrences._RESERVED_OCCURRENCE_COLUMNS`` during
+    ``topiary --external-input ... --external-policy rescore``.  This helper renames
+    every colliding column to ``lens_<col>`` (preserving all data) while keeping all
+    LENS binding, peptide, allele, and context columns intact.
+
+    Returns ``(n_data_rows, renamed_column_pairs)``.
+    """
+    src_path = Path(src)
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    in_opener = gzip.open if src_path.suffix.lower() == ".gz" else open
+    out_opener = gzip.open if dst_path.suffix.lower() == ".gz" else open
+
+    renamed: list[str] = []
+    n_rows = 0
+    with (
+        in_opener(src_path, "rt", encoding="utf-8", errors="replace") as fin,
+        out_opener(dst_path, "wt", encoding="utf-8") as fout,
+    ):
+        header_written = False
+        for line in fin:
+            if not header_written:
+                if line.startswith("#") or not line.strip():
+                    fout.write(line)
+                    continue
+                eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                cols = line.rstrip("\r\n").split("\t")
+                existing = set(cols)
+                new_cols: list[str] = []
+                for col in cols:
+                    if col in TOPIARY_RESERVED_LENS_COLUMNS:
+                        cand = f"lens_{col}"
+                        if cand in existing:
+                            cand = f"lens_{col}_orig"
+                        existing.add(cand)
+                        new_cols.append(cand)
+                        renamed.append(f"{col}->{cand}")
+                    else:
+                        new_cols.append(col)
+                fout.write("\t".join(new_cols) + eol)
+                header_written = True
+                continue
+            fout.write(line)
+            if line.strip():
+                n_rows += 1
+    return n_rows, renamed
+
+
+def stamp_provenance_header(
+    path: str | Path,
+    headers: Mapping[str, str],
+    *,
+    tool_version_pkgs: Sequence[str] = (),
+) -> list[str]:
+    """Atomically prepend ``#key=value`` provenance comment headers to a TSV/CSV file (plain or ``.gz``).
+
+    Existing comment keys already present at the top of the file are never duplicated.
+    Returns the list of newly stamped ``key=value`` strings.
+    """
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Cannot stamp provenance header on missing file: {target}")
+
+    desired: dict[str, str] = {}
+    for pkg in tool_version_pkgs:
+        pkg_clean = pkg.strip()
+        if not pkg_clean:
+            continue
+        key = f"{pkg_clean.lower().replace('-', '_')}_version"
+        try:
+            desired[key] = importlib.metadata.version(pkg_clean)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    for k, v in headers.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if ks and vs:
+            desired[ks] = vs
+    desired.setdefault("tsarun_version", _TSARUN_VERSION)
+
+    is_gz = target.suffix.lower() == ".gz"
+    in_opener = gzip.open if is_gz else open
+    existing_keys: set[str] = set()
+    with in_opener(target, "rt", encoding="utf-8", errors="replace") as fin:
+        for line in fin:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").strip()
+                if "=" in body:
+                    ek = body.split("=", 1)[0].strip().lower()
+                    if ek:
+                        existing_keys.add(ek)
+                continue
+            break
+
+    to_add = [(k, v) for k, v in desired.items() if k.lower() not in existing_keys]
+    if not to_add:
+        return []
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    out_opener = gzip.open if is_gz else open
+    try:
+        with (
+            in_opener(target, "rt", encoding="utf-8", errors="replace") as fin,
+            out_opener(tmp_path, "wt", encoding="utf-8") as fout,
+        ):
+            for k, v in to_add:
+                fout.write(f"#{k}={v}\n")
+            while True:
+                chunk = fin.read(1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return [f"{k}={v}" for k, v in to_add]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m tsarun.prep")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -175,6 +336,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_csq.add_argument("--output", required=True)
     p_csq.add_argument("--coding-output", default="")
 
+    p_lens = sub.add_parser(
+        "sanitize-lens-for-topiary",
+        help="Rename Topiary-reserved columns (e.g. candidate_id) in LENS v1.9+ reports",
+    )
+    p_lens.add_argument("--input", required=True)
+    p_lens.add_argument("--output", required=True)
+
+    p_stamp = sub.add_parser(
+        "stamp-provenance-header",
+        help="Atomically prepend #key=value provenance and exact tool versions to a TSV/CSV output",
+    )
+    p_stamp.add_argument("--file", required=True)
+    p_stamp.add_argument(
+        "--tool-version",
+        action="append",
+        default=[],
+        help="Installed Python package name whose version should be stamped as #<pkg>_version=<ver>",
+    )
+    p_stamp.add_argument(
+        "--kv",
+        action="append",
+        default=[],
+        help="Provenance key=value pair to prepend (repeatable)",
+    )
+
     p_nn = sub.add_parser("nextneopi-config", help="Write hardened 50 GB nextNEOpi Nextflow config")
     p_nn.add_argument("--output", required=True)
 
@@ -182,6 +368,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "filter-canonical-csq":
         n = filter_canonical_csq(args.input, args.output, args.coding_output or None)
         print(f"Filtered {args.input} -> {args.output} ({n} canonical coding variants)")
+        return 0
+    if args.cmd == "sanitize-lens-for-topiary":
+        n_rows, renamed = sanitize_lens_for_topiary(args.input, args.output)
+        ren_str = ", ".join(renamed) if renamed else "none"
+        print(f"Sanitized {args.input} -> {args.output} ({n_rows} rows; renamed: {ren_str})")
+        return 0
+    if args.cmd == "stamp-provenance-header":
+        kv_map: dict[str, str] = {}
+        for item in args.kv:
+            if "=" not in item:
+                raise ValueError(f"--kv expects KEY=VALUE, got {item!r}")
+            k, v = item.split("=", 1)
+            kv_map[k.strip()] = v.strip()
+        added = stamp_provenance_header(args.file, kv_map, tool_version_pkgs=args.tool_version)
+        print(f"Stamped {len(added)} provenance header(s) onto {args.file}")
         return 0
     if args.cmd == "nextneopi-config":
         out = Path(args.output)

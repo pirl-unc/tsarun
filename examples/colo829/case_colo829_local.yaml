@@ -19,6 +19,8 @@ germline_vcf: /Users/iskander/data/colo829/germline/colo829bl_germline.coding.vc
 germline_cache_fasta: /Users/iskander/data/colo829/germline/colo829bl_germline_self_proteome.fasta
 netmhcpan_bin: /Users/iskander/code/netmhc-bundle/bin/netMHCpan-4.2
 score_cache: /tmp/tsarun_colo829_mhctools_cache.sqlite
+ms_results: /Users/iskander/Downloads/Copy of 2026-12-15_UNC_Biognosys_newFASTA_Results.xlsx
+ms_sheet: Peptide Intensities
 
 timepoints:
   T0:

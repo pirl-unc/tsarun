@@ -901,11 +901,15 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
 
     # 3. LENS report TSV
     if {"peptide", "pep_context", "antigen_source"} <= col_low:
-        has_cid = "candidate_id" in col_low
+        has_cid = "candidate_id" in col_low or "lens_candidate_id" in col_low
         p_ver = ">=1.9 (candidate_id schema)" if has_cid else "<1.9 (legacy report schema)"
         ev = ["LENS report columns (peptide, pep_context, antigen_source)"]
         if has_cid:
-            ev.append("candidate_id column present (LENS >=1.9 / 1.9.4-dev schema)")
+            ev.append(
+                "lens_candidate_id column present (sanitized LENS >=1.9)"
+                if "lens_candidate_id" in col_low
+                else "candidate_id column present (LENS >=1.9 / 1.9.4-dev schema)"
+            )
         return SniffedArtifact(
             path=str(path),
             pipeline_id="lens",
@@ -1501,24 +1505,32 @@ def _run_sniff_sanity_checks(
                 )
             )
 
-    # 2. Duplicate pipeline/format outputs for the same sample
-    by_slot: dict[tuple[str, str, str, str], list[SniffedArtifact]] = {}
+    # 2. Duplicate pipeline/format outputs for the same sample + ORF mode + sequencing modality
+    by_slot: dict[tuple[str, str, str, str, str, str], list[SniffedArtifact]] = {}
     for a in artifacts:
         if a.artifact_role == "tsa_output" and a.pipeline_id != "unknown":
             # ScanNeo2 legitimately emits up to 5 distinct track filenames (custom, altsplicing, etc.)
             track_tok = Path(a.path).name if a.pipeline_id == "scanneo2" else ""
-            slot = (a.sample_id.lower(), a.pipeline_id, a.tsamerge_format, track_tok)
+            slot = (
+                a.sample_id.lower(),
+                a.pipeline_id,
+                a.tsamerge_format,
+                a.orf_method.lower(),
+                "+".join(a.sequencing),
+                track_tok,
+            )
             by_slot.setdefault(slot, []).append(a)
-    for (samp, pid, fmt, _trk), items in sorted(by_slot.items()):
+    for (samp, pid, fmt, orf_m, seq_s, _trk), items in sorted(by_slot.items()):
         if len(items) > 1:
             vers = ", ".join(sorted({i.pipeline_version or "unknown" for i in items}))
+            slot_desc = ", ".join(tok for tok in (samp or "sample", pid, fmt, orf_m, seq_s) if tok)
             warnings.append(
                 SanityWarning(
                     code="DUPLICATE_PIPELINE_OUTPUT",
                     severity="warning",
                     path=items[0].path,
                     message=(
-                        f"Found {len(items)} cached outputs for ({samp or 'sample'}, {pid}, {fmt}) "
+                        f"Found {len(items)} cached outputs for ({slot_desc}) "
                         f"[versions: {vers}]: {', '.join(Path(i.path).name for i in items[:4])}"
                     ),
                 )

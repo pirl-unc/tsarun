@@ -278,3 +278,152 @@ def test_smaht_dac_cwl_truthset_data_source_and_pirl_benchmarks_loader(tmp_path:
     assert bench_case.available_sequencing_for(("T0",)) == ("ILMN", "PacBio")
     art = bench_case.find_materialized_artifacts(("T0",), ("ILMN",), data_source="pirl_omics_benchmarks")
     assert art is not None and art.somatic_vcf.endswith("COLO829_somatic_pass.vep.vcf")
+
+
+def test_lens_sanitization_provenance_stamping_and_stage5_verify_ms(tmp_path: Path) -> None:
+    from tsarun.planner import validate_plan_provenance
+
+    # 1. LENS -> Topiary auto-inserts sanitize-lens-for-topiary, routes to mhcflurry-affinity, stamps headers,
+    #    and Stage-5 runs fragpipe -> tsamerge verify-ms + compare-runs attribution with --strict-provenance!
+    case = PatientCase.from_dict(
+        {
+            "sample_id": "PT_MS",
+            "cancer_type": "SKCM",
+            "hla_alleles": ["HLA-A*01:01"],
+            "ms_raw_files": ["/ms/PT_MS_rep1.mzML", "/ms/PT_MS_rep2.mzML"],
+            "timepoints": {
+                "T0": {
+                    "artifacts": [
+                        {
+                            "data_source": "ENA_PRJNA1134786",
+                            "source_kind": "pipeline_output",
+                            "genomics_pipeline": "immunoNX",
+                            "sequencing": ["ILMN"],
+                            "lens_report": "/data/PT_MS.lens.base_report.tsv",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+    exp = ExperimentSpec.from_dict(
+        {
+            "name": "lens_and_ms",
+            "profile": "local",
+            "tsamerge": {"strict_provenance": True},
+            "immunopeptidomics": {
+                "ms_search_pipeline": "fragpipe",
+                "run_verify_ms": True,
+            },
+            "tracks": [
+                {
+                    "run_id": "lens_topiary_t0",
+                    "data_source": "ENA_PRJNA1134786",
+                    "genomics": "immunoNX",
+                    "orf_method": "lens",
+                    "epitope_method": "topiary",
+                    "sequencing": ["ILMN"],
+                    "timepoints": ["T0"],
+                    "mhc_predictor": "mhcflurry",
+                }
+            ],
+        }
+    )
+    plan = plan_experiment(case, exp, out_dir=tmp_path / "run_ms")
+    assert validate_plan_provenance(plan, case) == []
+
+    # Auto-inserted LENS sanitization step precedes Topiary
+    prep_steps = [s for s in plan.steps if s.pipeline_id == "sanitize-lens-for-topiary"]
+    assert len(prep_steps) == 1
+    top_steps = [s for s in plan.steps if s.pipeline_id == "topiary"]
+    assert len(top_steps) == 1
+    assert prep_steps[0].step_id in top_steps[0].depends_on
+    assert "lens_sanitized_for_topiary.tsv" in top_steps[0].shell_command
+    assert "--predictor mhcflurry-affinity" in top_steps[0].shell_command
+    assert "stamp-provenance-header" in top_steps[0].shell_command
+    assert "--tool-version topiary" in top_steps[0].shell_command
+    assert "data_source=ENA_PRJNA1134786" in top_steps[0].shell_command
+    assert "genomics_pipeline=immunoNX" in top_steps[0].shell_command
+    assert plan.tsa_runs[0].metadata["mhc_predictor"] == "mhcflurry-affinity"
+
+    # Stage-4 tsamerge includes --strict-provenance
+    merge_step = plan.step_map()[plan.tsamerge_step_id]
+    assert "--strict-provenance" in merge_step.command
+
+    # Stage-5a FragPipe depends on tsamerge; Stage-5b verify-ms depends on both tsamerge & FragPipe
+    ms_steps = [s for s in plan.steps if s.pipeline_id == "fragpipe"]
+    assert len(ms_steps) == 1
+    assert ms_steps[0].stage == "immunopeptidomics"
+    assert ms_steps[0].depends_on == (plan.tsamerge_step_id,)
+
+    verify_steps = [s for s in plan.steps if s.pipeline_id == "tsamerge-verify-ms"]
+    assert len(verify_steps) == 1
+    assert set(verify_steps[0].depends_on) == {plan.tsamerge_step_id, ms_steps[0].step_id}
+    assert "tsamerge verify-ms" in verify_steps[0].shell_command
+    assert "tsamerge compare-runs" in verify_steps[0].shell_command
+    assert ms_steps[0].outputs["ms_peptides_tsv"] in verify_steps[0].shell_command
+
+    # 2. Precomputed ms_results without ms_search_pipeline wires verify-ms directly after tsamerge
+    case_pre_ms = PatientCase.from_dict(
+        {
+            "sample_id": "PT_PRE_MS",
+            "hla_alleles": ["HLA-A*01:01"],
+            "ms_results": "/ms/Biognosys Results.xlsx",
+            "ms_sheet": "Peptide Intensities",
+            "timepoints": {
+                "T0": {
+                    "artifacts": [
+                        {
+                            "data_source": "SMaHT_DAC_truthset",
+                            "source_kind": "truthset",
+                            "genomics_pipeline": "",
+                            "sequencing": ["ILMN"],
+                            "somatic_vcf": "/data/somatic.vcf",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+    exp_pre_ms = ExperimentSpec(
+        tracks=(
+            TrackSpec(
+                data_source="SMaHT_DAC_truthset",
+                orf_method="varcode",
+                epitope_method="topiary",
+                sequencing=("ILMN",),
+                timepoints=("T0",),
+            ),
+        ),
+        run_verify_ms=True,
+    )
+    plan_pre = plan_experiment(case_pre_ms, exp_pre_ms, out_dir=tmp_path / "run_pre_ms")
+    assert validate_plan_provenance(plan_pre, case_pre_ms) == []
+    v_steps = [s for s in plan_pre.steps if s.pipeline_id == "tsamerge-verify-ms"]
+    assert len(v_steps) == 1
+    assert v_steps[0].depends_on == (plan_pre.tsamerge_step_id,)
+    assert "'/ms/Biognosys Results.xlsx'" in v_steps[0].shell_command
+    assert "--sheet 'Peptide Intensities'" in v_steps[0].shell_command
+
+    # 3. run_verify_ms=True with neither ms_results nor ms_raw_files is explicitly audited as skipped
+    case_no_ms = PatientCase.from_dict({**case_pre_ms.to_dict(), "ms_results": "", "ms_sheet": ""})
+    plan_no_ms = plan_experiment(case_no_ms, exp_pre_ms, out_dir=tmp_path / "run_no_ms")
+    assert any(sk.epitope_method == "tsamerge-verify-ms" for sk in plan_no_ms.skipped)
+
+
+def test_colo829_and_hcc1395_examples_plan_cleanly(tmp_path: Path) -> None:
+    from tsarun.planner import validate_plan_provenance
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for sample_dir, case_fn, exp_fn, min_runs in (
+        ("colo829", "case_colo829_local.yaml", "experiment_colo829_local.yaml", 17),
+        ("hcc1395", "case_hcc1395_local.yaml", "experiment_hcc1395_local.yaml", 19),
+    ):
+        case = PatientCase.from_file(repo_root / "examples" / sample_dir / case_fn)
+        exp = ExperimentSpec.from_file(repo_root / "examples" / sample_dir / exp_fn)
+        plan = plan_experiment(case, exp, out_dir=tmp_path / sample_dir)
+        assert len(plan.tsa_runs) >= min_runs
+        assert validate_plan_provenance(plan, case) == []
+        assert any(s.pipeline_id == "sanitize-lens-for-topiary" for s in plan.steps)
+        assert any(s.pipeline_id == "tsamerge-verify-ms" for s in plan.steps)
+        assert "--strict-provenance" in plan.step_map()[plan.tsamerge_step_id].command

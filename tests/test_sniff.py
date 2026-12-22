@@ -409,3 +409,79 @@ def test_adversarial_provenance_sanity_checks_and_stale_cache_invalidation(tmp_p
     in_file.write_text("v2_longer_input_content\n", encoding="utf-8")
     run4 = execute_local(_make_plan("run_v2"), out_dir=tmp_path / "run_cache_test", resume=True, quiet=True)
     assert run4.receipts[0].status == "succeeded"
+
+
+def test_prep_sanitize_lens_and_stamp_provenance_header_exact_sniff(tmp_path: Path) -> None:
+    import gzip
+
+    from tsarun.prep import sanitize_lens_for_topiary, stamp_provenance_header
+
+    # 1. sanitize_lens_for_topiary renames colliding Topiary columns losslessly
+    raw_lens = tmp_path / "COLO829.lens.base_report.tsv"
+    raw_lens.write_text(
+        "candidate_id\tpeptide\tallele\tpep_context\tantigen_source\toffset\n"
+        "CAND_0\tGLATEKSRW\tHLA-A*01:01\tKKGLATEKSRWSG\tSNV\t0\n",
+        encoding="utf-8",
+    )
+    san_lens = tmp_path / "sanitized.tsv"
+    n_rows, renamed = sanitize_lens_for_topiary(raw_lens, san_lens)
+    assert n_rows == 1
+    assert "candidate_id->lens_candidate_id" in renamed
+    assert "offset->lens_offset" in renamed
+    san_lines = san_lens.read_text(encoding="utf-8").splitlines()
+    assert san_lines[0].startswith("lens_candidate_id\tpeptide\tallele\t")
+    assert "lens_offset" in san_lines[0].split("\t")
+    # Sniffer still recognizes sanitized LENS as >=1.9
+    hit_san = sniff_file(san_lens)
+    assert hit_san is not None
+    assert hit_san.pipeline_id == "lens"
+    assert ">=1.9" in hit_san.pipeline_version
+
+    # 2. stamp_provenance_header upgrades Topiary fragments & gzipped predictions to exact version sniffing
+    frag = tmp_path / "COLO829_topiary_fragments.tsv"
+    frag.write_text(
+        "fragment_id\tsource_type\tsequence\tannotations\tsample_name\n"
+        "f1\tvariant:snv\tGLATEKSRW\t{}\tCOLO829\n",
+        encoding="utf-8",
+    )
+    hit_before = sniff_file(frag)
+    assert hit_before is not None
+    assert hit_before.version_confidence == "inferred_schema"
+
+    added = stamp_provenance_header(
+        frag,
+        {
+            "topiary_version": "6.29.0",
+            "format": "topiary_protein_fragment",
+            "orf_method": "isovar",
+            "epitope_method": "Topiary",
+            "data_source": "SMaHT_DAC_truthset",
+            "sequencing": "ILMN",
+            "timepoints": "T0",
+        },
+    )
+    assert any(x == "topiary_version=6.29.0" for x in added)
+    # Re-stamping the same keys is idempotent (0 new lines)
+    assert stamp_provenance_header(frag, {"topiary_version": "6.29.0", "orf_method": "isovar"}) == []
+
+    hit_after = sniff_file(frag)
+    assert hit_after is not None
+    assert hit_after.pipeline_id == "topiary"
+    assert hit_after.pipeline_version == "6.29.0"
+    assert hit_after.version_confidence == "exact"
+    assert hit_after.orf_method == "isovar"
+    assert hit_after.data_source == "SMaHT_DAC_truthset"
+
+    # Gzipped Topiary predictions CSV round-trip
+    pred_gz = tmp_path / "COLO829_topiary_predictions.csv.gz"
+    with gzip.open(pred_gz, "wt", encoding="utf-8") as fh:
+        fh.write("peptide,allele,percentile_rank,prediction_method_name,predictor_version\n")
+        fh.write("GLATEKSRW,HLA-A*01:01,0.5,mhcflurry,2.5.45\n")
+    added_gz = stamp_provenance_header(pred_gz, {"topiary_version": "6.29.0", "orf_method": "varcode"})
+    assert any(x == "topiary_version=6.29.0" for x in added_gz)
+    hit_pred = sniff_file(pred_gz)
+    assert hit_pred is not None
+    assert hit_pred.pipeline_id == "topiary"
+    assert hit_pred.pipeline_version == "6.29.0"
+    assert hit_pred.version_confidence == "exact"
+    assert hit_pred.tool_versions["mhcflurry"] == "2.5.45"

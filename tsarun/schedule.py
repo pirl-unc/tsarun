@@ -52,6 +52,7 @@ COMPUTE_TARGETS: dict[str, ComputeTarget] = {
 # Empirically calibrated baseline step durations (seconds) from real COLO829 / HCC1395 runs
 _DEFAULT_STEP_DURATION_S: dict[str, float] = {
     "canonical-csq-filter": 3.0,
+    "sanitize-lens-for-topiary": 3.0,
     "samtools-merge": 25.0,
     "bcftools-concat": 10.0,
     "varcode": 25.0,
@@ -106,6 +107,7 @@ _DEFAULT_STEP_DURATION_S: dict[str, float] = {
     "egg": 7200.0,
     "dna-seq-neoantigen-prediction": 5400.0,
     "tsamerge": 120.0,
+    "tsamerge-verify-ms": 30.0,
 }
 
 
