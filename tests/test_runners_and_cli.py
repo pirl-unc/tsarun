@@ -31,7 +31,9 @@ def test_script_bundle_and_runplz_generation(tmp_path: Path) -> None:
     configs = list((tmp_path / "configs").iterdir())
     names = {c.name for c in configs}
     assert any("magnetar.yaml" in n for n in names)
-    assert any("lens_manifest.tsv" in n for n in names)
+    assert any("lens_manifest.csv" in n for n in names)
+    assert any("raft.cfg" in n for n in names)
+    assert any("raft_nextflow.config" in n for n in names)
     assert any("nextneopi.csv" in n for n in names)
     assert any("oncoanalyser.csv" in n for n in names)
     assert any("pacsomatic.csv" in n for n in names)

@@ -1,0 +1,1191 @@
+"""Unified execution site profiles (``gcp.yaml``, ``longleaf.yaml``, ``local.yaml``),
+cloud engine config emitters, controller-vs-worker dispatch classification, and GCS staging.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .schema import PatientCase, load_yaml_or_json
+
+VALID_SITE_PROVIDERS: tuple[str, ...] = (
+    "local",
+    "slurm",
+    "gcp",
+    "aws",
+    "brev",
+    "modal",
+    "colab",
+    "ssh",
+)
+
+VALID_RUNPLZ_TARGETS: tuple[str, ...] = (
+    "local",
+    "slurm",
+    "gcp",
+    "aws",
+    "brev",
+    "modal",
+    "colab",
+    "ssh",
+)
+
+VALID_EXECUTION_SCOPES: tuple[str, ...] = ("controller", "worker")
+VALID_NEXTFLOW_EXECUTORS: tuple[str, ...] = ("local", "slurm", "google-batch")
+VALID_WDL_EXECUTORS: tuple[str, ...] = ("miniwdl", "cromwell-local", "cromwell-gcpbatch")
+VALID_SNAKEMAKE_EXECUTORS: tuple[str, ...] = ("local", "slurm", "googlebatch")
+VALID_CWL_RUNNERS: tuple[str, ...] = ("cwltool", "toil-cwl-runner")
+
+DEFAULT_GCP_RUNNER_IMAGE: str = "ghcr.io/pirl-unc/tsarun-runner:latest"
+
+_INDEX_SUFFIX_CANDIDATES: dict[str, tuple[str, ...]] = {
+    ".bam": (".bai",),
+    ".cram": (".crai",),
+    ".vcf.gz": (".tbi", ".csi"),
+    ".bcf": (".csi",),
+    ".fa": (".fai",),
+    ".fasta": (".fai",),
+    ".fa.gz": (".fai", ".gzi"),
+    ".fasta.gz": (".fai", ".gzi"),
+}
+
+
+def is_gcs_uri(path: str) -> bool:
+    """Return ``True`` when ``path`` is a Google Cloud Storage (``gs://``) URI.
+
+    Parameters
+    ----------
+    path : str
+        Local filesystem path or remote URI.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``path`` begins with ``gs://``.
+    """
+    return str(path or "").strip().lower().startswith("gs://")
+
+
+def normalize_gcs_prefix(uri: str) -> str:
+    """Normalize and validate a ``gs://bucket[/prefix]`` URI without trailing slash.
+
+    Parameters
+    ----------
+    uri : str
+        Raw GCS bucket or prefix URI.
+
+    Returns
+    -------
+    str
+        Normalized URI with trailing slashes removed, or ``""`` if blank.
+    """
+    cleaned = str(uri or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if not cleaned.lower().startswith("gs://") or len(cleaned) <= 5:
+        raise ValueError(f"Expected a gs://bucket[/prefix] URI, got {uri!r}")
+    return cleaned
+
+
+def infer_gcp_region_from_zone(zone: str) -> str:
+    """Derive a GCP region name (e.g. ``us-east1``) from a zone (e.g. ``us-east1-b``).
+
+    Parameters
+    ----------
+    zone : str
+        GCE zone string.
+
+    Returns
+    -------
+    str
+        Region prefix, or ``""`` when ``zone`` is empty.
+    """
+    z = zone.strip()
+    if not z:
+        return ""
+    parts = z.rsplit("-", 1)
+    if len(parts) == 2 and len(parts[1]) == 1 and parts[1].isalpha():
+        return parts[0]
+    return z
+
+
+@dataclass(frozen=True)
+class SiteReferences:
+    """Shared read-only reference caches declared in a site profile.
+
+    Attributes
+    ----------
+    grch38_fasta : str
+        GRCh38 reference genome FASTA path or ``gs://`` URI.
+    grch38_gtf : str
+        GRCh38 GENCODE/Ensembl GTF annotation path or URI.
+    vep_cache : str
+        Ensembl VEP cache directory or GCS prefix.
+    hmf_bundle : str
+        Hartwig Medical Foundation reference bundle path/URI (for ``nf-core/oncoanalyser``).
+    lens_refs : str
+        LENS/RAFT reference directory or GCS prefix.
+    star_index : str
+        STAR genome index directory or GCS prefix.
+    ensembl_cache : str
+        PyEnsembl / Ensembl release cache directory or GCS prefix.
+    proteome_fasta : str
+        Reference proteome translations FASTA (for Exacto / Nexus ``peptide_prediction_exacto``).
+    extra : dict[str, str]
+        Additional named reference paths or URIs.
+    """
+
+    grch38_fasta: str = ""
+    grch38_gtf: str = ""
+    vep_cache: str = ""
+    hmf_bundle: str = ""
+    lens_refs: str = ""
+    star_index: str = ""
+    ensembl_cache: str = ""
+    proteome_fasta: str = ""
+    extra: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> SiteReferences:
+        """Construct :class:`SiteReferences` from a YAML/JSON mapping."""
+        if not isinstance(data, Mapping):
+            return cls()
+        known = {
+            "grch38_fasta",
+            "grch38_gtf",
+            "vep_cache",
+            "hmf_bundle",
+            "lens_refs",
+            "star_index",
+            "ensembl_cache",
+            "proteome_fasta",
+            "extra",
+        }
+        raw_extra = data.get("extra")
+        extra_map: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_extra.items() if v is not None and str(v).strip()}
+            if isinstance(raw_extra, Mapping)
+            else {}
+        )
+        for k, v in data.items():
+            if k not in known and v is not None and str(v).strip():
+                extra_map[str(k)] = str(v).strip()
+        return cls(
+            grch38_fasta=str(data.get("grch38_fasta") or "").strip(),
+            grch38_gtf=str(data.get("grch38_gtf") or "").strip(),
+            vep_cache=str(data.get("vep_cache") or "").strip(),
+            hmf_bundle=str(data.get("hmf_bundle") or "").strip(),
+            lens_refs=str(data.get("lens_refs") or "").strip(),
+            star_index=str(data.get("star_index") or "").strip(),
+            ensembl_cache=str(data.get("ensembl_cache") or "").strip(),
+            proteome_fasta=str(data.get("proteome_fasta") or "").strip(),
+            extra=extra_map,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize non-empty reference entries to a plain dictionary."""
+        out: dict[str, Any] = {}
+        for key in (
+            "grch38_fasta",
+            "grch38_gtf",
+            "vep_cache",
+            "hmf_bundle",
+            "lens_refs",
+            "star_index",
+            "ensembl_cache",
+            "proteome_fasta",
+        ):
+            val = getattr(self, key)
+            if val:
+                out[key] = val
+        if self.extra:
+            out["extra"] = dict(self.extra)
+        return out
+
+
+@dataclass(frozen=True)
+class SiteConfig:
+    """Unified site execution profile shared across all workflow engines in ``tsarun``.
+
+    Captures cloud project/region/zone/network/buckets, spot/machine/GPU defaults,
+    dollar budget guardrails, shared reference caches, and per-engine executor policies
+    in one reusable YAML/JSON file (e.g. ``gcp.yaml``, ``longleaf.yaml``, ``local.yaml``).
+    """
+
+    name: str = "local"
+    provider: str = "local"
+    project: str = ""
+    region: str = ""
+    zone: str = ""
+    fallback_zones: tuple[str, ...] = ()
+    service_account: str = ""
+    network: str = ""
+    subnet: str = ""
+    no_address: bool = False
+    iap_tunnel: bool = False
+    scopes: str = "storage-rw"
+    work_bucket: str = ""
+    results_bucket: str = ""
+    scratch_dir: str = ""
+    spot: bool = True
+    machine_type: str = ""
+    gpu_type: str = ""
+    boot_disk_gb: int = 200
+    budget_usd: float | None = None
+    max_parallel: int | None = None
+    compute_target: str = ""
+    runplz_target: str = ""
+    runner_image: str = ""
+    container_profile: str = ""
+    nextflow_executor: str = ""
+    wdl_executor: str = ""
+    snakemake_executor: str = ""
+    cwl_runner: str = ""
+    slurm_partition: str = ""
+    slurm_gpu_partition: str = ""
+    slurm_account: str = ""
+    slurm_host: str = ""
+    slurm_runtime: str = "apptainer"
+    slurm_sif_cache: str = ""
+    aws_region: str = ""
+    aws_key_name: str = ""
+    ssh_host: str = ""
+    modal_volume: str = ""
+    references: SiteReferences = field(default_factory=SiteReferences)
+    metadata: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        prov = str(self.provider or "local").strip().lower()
+        if prov not in VALID_SITE_PROVIDERS:
+            raise ValueError(
+                f"Unsupported site provider {self.provider!r}; expected one of {VALID_SITE_PROVIDERS}"
+            )
+        object.__setattr__(self, "provider", prov)
+
+        if self.runplz_target:
+            rt = self.runplz_target.strip().lower()
+            if rt not in VALID_RUNPLZ_TARGETS:
+                raise ValueError(
+                    f"Unsupported runplz_target {self.runplz_target!r}; expected one of {VALID_RUNPLZ_TARGETS}"
+                )
+            object.__setattr__(self, "runplz_target", rt)
+
+        if self.nextflow_executor:
+            nfe = self.nextflow_executor.strip().lower()
+            if nfe not in VALID_NEXTFLOW_EXECUTORS:
+                raise ValueError(
+                    f"Unsupported nextflow_executor {self.nextflow_executor!r}; expected one of {VALID_NEXTFLOW_EXECUTORS}"
+                )
+            object.__setattr__(self, "nextflow_executor", nfe)
+
+        if self.wdl_executor:
+            we = self.wdl_executor.strip().lower()
+            if we not in VALID_WDL_EXECUTORS:
+                raise ValueError(
+                    f"Unsupported wdl_executor {self.wdl_executor!r}; expected one of {VALID_WDL_EXECUTORS}"
+                )
+            object.__setattr__(self, "wdl_executor", we)
+
+        if self.snakemake_executor:
+            se = self.snakemake_executor.strip().lower()
+            if se not in VALID_SNAKEMAKE_EXECUTORS:
+                raise ValueError(
+                    f"Unsupported snakemake_executor {self.snakemake_executor!r}; expected one of {VALID_SNAKEMAKE_EXECUTORS}"
+                )
+            object.__setattr__(self, "snakemake_executor", se)
+
+        if self.cwl_runner:
+            cr = self.cwl_runner.strip().lower()
+            if cr not in VALID_CWL_RUNNERS:
+                raise ValueError(
+                    f"Unsupported cwl_runner {self.cwl_runner!r}; expected one of {VALID_CWL_RUNNERS}"
+                )
+            object.__setattr__(self, "cwl_runner", cr)
+
+        if self.boot_disk_gb < 20:
+            raise ValueError(f"boot_disk_gb must be >= 20, got {self.boot_disk_gb}")
+        if self.budget_usd is not None and self.budget_usd < 0:
+            raise ValueError(f"budget_usd must be non-negative, got {self.budget_usd}")
+        if self.max_parallel is not None and self.max_parallel < 1:
+            raise ValueError(f"max_parallel must be >= 1, got {self.max_parallel}")
+
+        if prov == "gcp":
+            if not self.project.strip():
+                raise ValueError("GCP SiteConfig requires a non-empty 'project'")
+            reg = self.region.strip()
+            zn = self.zone.strip()
+            if not reg and zn:
+                reg = infer_gcp_region_from_zone(zn)
+                object.__setattr__(self, "region", reg)
+            elif reg and not zn:
+                zn = f"{reg}-b"
+                object.__setattr__(self, "zone", zn)
+            if not reg:
+                raise ValueError("GCP SiteConfig requires 'region' or 'zone'")
+            if self.fallback_zones:
+                seen_z: set[str] = {zn} if zn else set()
+                for fz in self.fallback_zones:
+                    if fz in seen_z:
+                        raise ValueError(
+                            f"GCP SiteConfig fallback_zones must be distinct from zone {zn!r} and each other; duplicate {fz!r}"
+                        )
+                    seen_z.add(fz)
+                    fz_reg = infer_gcp_region_from_zone(fz)
+                    if fz_reg != reg:
+                        raise ValueError(
+                            f"GCP SiteConfig fallback zone {fz!r} (region {fz_reg!r}) must match site region {reg!r}"
+                        )
+            wb = normalize_gcs_prefix(self.work_bucket)
+            rb = normalize_gcs_prefix(self.results_bucket)
+            object.__setattr__(self, "work_bucket", wb)
+            object.__setattr__(self, "results_bucket", rb)
+            if self.effective_nextflow_executor() == "google-batch" and not wb:
+                raise ValueError("GCP SiteConfig with google-batch requires a gs:// 'work_bucket'")
+            if self.effective_wdl_executor() == "cromwell-gcpbatch" and not wb:
+                raise ValueError("GCP SiteConfig with cromwell-gcpbatch requires a gs:// 'work_bucket'")
+        else:
+            if self.work_bucket and is_gcs_uri(self.work_bucket):
+                object.__setattr__(self, "work_bucket", normalize_gcs_prefix(self.work_bucket))
+            if self.results_bucket and is_gcs_uri(self.results_bucket):
+                object.__setattr__(self, "results_bucket", normalize_gcs_prefix(self.results_bucket))
+
+    def effective_nextflow_executor(self) -> str:
+        """Resolve the Nextflow executor (``google-batch``, ``slurm``, or ``local``)."""
+        if self.nextflow_executor:
+            return self.nextflow_executor
+        if self.provider == "gcp":
+            return "google-batch"
+        if self.provider == "slurm":
+            return "slurm"
+        return "local"
+
+    def effective_wdl_executor(self) -> str:
+        """Resolve the WDL execution mode (``cromwell-gcpbatch``, ``miniwdl``, or ``cromwell-local``)."""
+        if self.wdl_executor:
+            return self.wdl_executor
+        if self.provider == "gcp":
+            return "cromwell-gcpbatch"
+        return "miniwdl"
+
+    def effective_snakemake_executor(self) -> str:
+        """Resolve the Snakemake executor (``local``, ``googlebatch``, or ``slurm``)."""
+        if self.snakemake_executor:
+            return self.snakemake_executor
+        if self.provider == "slurm":
+            return "slurm"
+        return "local"
+
+    def effective_cwl_runner(self) -> str:
+        """Resolve the CWL runner binary (``cwltool`` or ``toil-cwl-runner``)."""
+        return self.cwl_runner or "cwltool"
+
+    def effective_runplz_target(self) -> str:
+        """Resolve the ``runplz`` backend target for Tier-A worker dispatch."""
+        return self.runplz_target or self.provider
+
+    def effective_compute_target(self) -> str:
+        """Resolve the compute target key in :data:`tsarun.schedule.COMPUTE_TARGETS`."""
+        if self.compute_target:
+            return self.compute_target
+        if self.provider == "gcp":
+            if self.gpu_type.upper() == "H100":
+                return "gcp-a3-h100"
+            if self.gpu_type:
+                return "gcp-g2-l4"
+            return "gcp-c3-standard-16"
+        return {
+            "local": "local",
+            "slurm": "slurm",
+            "aws": "aws-c7i-4xlarge",
+            "brev": "brev-l4",
+            "modal": "modal-cpu-8",
+            "colab": "colab-highmem",
+            "ssh": "local",
+        }.get(self.provider, "local")
+
+    def effective_container_profile(self, fallback: str = "singularity") -> str:
+        """Resolve container profile (``docker``, ``singularity``, ``apptainer``, ``conda``)."""
+        if self.container_profile:
+            return self.container_profile
+        if self.provider in {"gcp", "aws", "brev", "modal", "colab"}:
+            return "docker"
+        if self.provider == "slurm":
+            return "singularity"
+        return fallback
+
+    def effective_runner_image(self) -> str:
+        """Resolve Tier-A unified Linux bioinformatics runner container image."""
+        if self.runner_image:
+            return self.runner_image
+        if self.provider == "gcp":
+            return DEFAULT_GCP_RUNNER_IMAGE
+        return "ubuntu:22.04"
+
+    def nextflow_work_dir(self, sample_id: str = "", experiment_name: str = "") -> str:
+        """Return the Nextflow ``workDir`` URI or path for a run."""
+        slug_parts = [p for p in (sample_id, experiment_name) if p]
+        suffix = "/".join(["nextflow-work", *slug_parts])
+        if self.work_bucket:
+            return f"{self.work_bucket.rstrip('/')}/{suffix}"
+        if self.scratch_dir:
+            return str(Path(self.scratch_dir) / suffix)
+        return "./work"
+
+    def cromwell_root_uri(self, sample_id: str = "", experiment_name: str = "") -> str:
+        """Return the Cromwell ``GCPBATCH`` execution root GCS URI."""
+        slug_parts = [p for p in (sample_id, experiment_name) if p]
+        suffix = "/".join(["cromwell-root", *slug_parts])
+        if self.work_bucket:
+            return f"{self.work_bucket.rstrip('/')}/{suffix}"
+        if self.results_bucket:
+            return f"{self.results_bucket.rstrip('/')}/{suffix}"
+        return ""
+
+    def step_remote_prefix(self, sample_id: str, experiment_name: str, step_id: str) -> str:
+        """Return the deterministic remote GCS output directory URI for one DAG step."""
+        if not self.results_bucket:
+            return ""
+        safe_sample = re.sub(r"[^A-Za-z0-9._-]+", "_", sample_id or "sample")
+        safe_exp = re.sub(r"[^A-Za-z0-9._-]+", "_", experiment_name or "default")
+        return f"{self.results_bucket.rstrip('/')}/{safe_sample}/{safe_exp}/steps/{step_id}"
+
+    def enrich_case(self, case: PatientCase) -> PatientCase:
+        """Return a :class:`PatientCase` with blank reference paths populated from site caches.
+
+        Case-explicit values always take precedence over site defaults.
+
+        Parameters
+        ----------
+        case : PatientCase
+            Input patient manifest.
+
+        Returns
+        -------
+        PatientCase
+            Enriched case (or ``case`` unchanged when no fields need filling).
+        """
+        genome_fasta = case.genome_fasta or self.references.grch38_fasta
+        annotation_gtf = case.annotation_gtf or self.references.grch38_gtf
+        cram_reference = case.cram_reference or self.references.grch38_fasta
+        if (
+            genome_fasta == case.genome_fasta
+            and annotation_gtf == case.annotation_gtf
+            and cram_reference == case.cram_reference
+        ):
+            return case
+        return PatientCase(
+            sample_id=case.sample_id,
+            cancer_type=case.cancer_type,
+            genome=case.genome,
+            genome_fasta=genome_fasta,
+            annotation_gtf=annotation_gtf,
+            cram_reference=cram_reference,
+            ensembl_release=case.ensembl_release,
+            ensembl_releases=case.ensembl_releases,
+            hla_alleles=case.hla_alleles,
+            germline_vcf=case.germline_vcf,
+            germline_sv_vcf=case.germline_sv_vcf,
+            germline_cache_fasta=case.germline_cache_fasta,
+            netmhcpan_bin=case.netmhcpan_bin,
+            score_cache=case.score_cache,
+            ms_results=case.ms_results,
+            ms_sheet=case.ms_sheet,
+            ms_raw_files=case.ms_raw_files,
+            normal_datasets=case.normal_datasets,
+            timepoints=case.timepoints,
+            joint_artifacts=case.joint_artifacts,
+            precomputed_tsa=case.precomputed_tsa,
+            metadata={**case.metadata, "site_profile": self.name},
+        )
+
+    @classmethod
+    def local(cls, name: str = "local") -> SiteConfig:
+        """Build a default local workstation :class:`SiteConfig`."""
+        return cls(
+            name=name,
+            provider="local",
+            spot=False,
+            compute_target="local",
+            runplz_target="local",
+            container_profile="docker",
+            nextflow_executor="local",
+            wdl_executor="miniwdl",
+            snakemake_executor="local",
+        )
+
+    @classmethod
+    def slurm_default(cls, name: str = "slurm") -> SiteConfig:
+        """Build a default Slurm HPC :class:`SiteConfig`."""
+        return cls(
+            name=name,
+            provider="slurm",
+            spot=False,
+            compute_target="slurm",
+            runplz_target="slurm",
+            container_profile="singularity",
+            nextflow_executor="slurm",
+            wdl_executor="miniwdl",
+            snakemake_executor="slurm",
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SiteConfig:
+        """Parse a :class:`SiteConfig` from a YAML/JSON mapping."""
+        raw_exec = data.get("executors")
+        exec_cfg: Mapping[str, Any] = raw_exec if isinstance(raw_exec, Mapping) else {}
+        raw_compute = data.get("compute")
+        comp_cfg: Mapping[str, Any] = raw_compute if isinstance(raw_compute, Mapping) else {}
+        raw_slurm = data.get("slurm")
+        slurm_cfg: Mapping[str, Any] = raw_slurm if isinstance(raw_slurm, Mapping) else {}
+        raw_aws = data.get("aws")
+        aws_cfg: Mapping[str, Any] = raw_aws if isinstance(raw_aws, Mapping) else {}
+        raw_meta = data.get("metadata")
+
+        raw_fb = data.get("fallback_zones") or ()
+        if isinstance(raw_fb, str):
+            fb_zones = tuple(z.strip() for z in raw_fb.split(",") if z.strip())
+        else:
+            fb_zones = tuple(str(z).strip() for z in raw_fb if str(z).strip())
+
+        budget_raw = data.get("budget_usd", comp_cfg.get("budget_usd"))
+        budget_val = float(budget_raw) if budget_raw is not None and str(budget_raw).strip() != "" else None
+        max_p_raw = data.get("max_parallel", comp_cfg.get("max_parallel"))
+        max_p_val = int(max_p_raw) if max_p_raw is not None and str(max_p_raw).strip() != "" else None
+
+        provider = str(data.get("provider") or ("gcp" if data.get("project") else "local")).strip().lower()
+        return cls(
+            name=str(data.get("name") or provider).strip(),
+            provider=provider,
+            project=str(data.get("project") or data.get("gcp_project") or "").strip(),
+            region=str(data.get("region") or data.get("gcp_region") or "").strip(),
+            zone=str(data.get("zone") or data.get("gcp_zone") or "").strip(),
+            fallback_zones=fb_zones,
+            service_account=str(data.get("service_account") or "").strip(),
+            network=str(data.get("network") or "").strip(),
+            subnet=str(data.get("subnet") or "").strip(),
+            no_address=bool(data.get("no_address", False)),
+            iap_tunnel=bool(data.get("iap_tunnel", data.get("no_address", False))),
+            scopes=str(data.get("scopes") or "storage-rw").strip(),
+            work_bucket=str(data.get("work_bucket") or "").strip(),
+            results_bucket=str(data.get("results_bucket") or "").strip(),
+            scratch_dir=str(data.get("scratch_dir") or "").strip(),
+            spot=bool(data.get("spot", comp_cfg.get("spot", provider == "gcp"))),
+            machine_type=str(data.get("machine_type") or comp_cfg.get("machine_type") or "").strip(),
+            gpu_type=str(data.get("gpu_type") or comp_cfg.get("gpu_type") or "").strip(),
+            boot_disk_gb=int(data.get("boot_disk_gb") or comp_cfg.get("boot_disk_gb") or 200),
+            budget_usd=budget_val,
+            max_parallel=max_p_val,
+            compute_target=str(data.get("compute_target") or comp_cfg.get("target") or "").strip(),
+            runplz_target=str(data.get("runplz_target") or comp_cfg.get("runplz_target") or "").strip(),
+            runner_image=str(data.get("runner_image") or comp_cfg.get("runner_image") or "").strip(),
+            container_profile=str(data.get("container_profile") or data.get("profile") or "").strip(),
+            nextflow_executor=str(
+                data.get("nextflow_executor") or exec_cfg.get("nextflow") or ""
+            ).strip(),
+            wdl_executor=str(data.get("wdl_executor") or exec_cfg.get("wdl") or "").strip(),
+            snakemake_executor=str(
+                data.get("snakemake_executor") or exec_cfg.get("snakemake") or ""
+            ).strip(),
+            cwl_runner=str(data.get("cwl_runner") or exec_cfg.get("cwl") or "").strip(),
+            slurm_partition=str(data.get("slurm_partition") or slurm_cfg.get("partition") or "").strip(),
+            slurm_gpu_partition=str(
+                data.get("slurm_gpu_partition") or slurm_cfg.get("gpu_partition") or ""
+            ).strip(),
+            slurm_account=str(data.get("slurm_account") or slurm_cfg.get("account") or "").strip(),
+            slurm_host=str(data.get("slurm_host") or slurm_cfg.get("host") or "").strip(),
+            slurm_runtime=str(
+                data.get("slurm_runtime") or slurm_cfg.get("runtime") or "apptainer"
+            ).strip(),
+            slurm_sif_cache=str(
+                data.get("slurm_sif_cache") or slurm_cfg.get("sif_cache") or ""
+            ).strip(),
+            aws_region=str(data.get("aws_region") or aws_cfg.get("region") or "").strip(),
+            aws_key_name=str(data.get("aws_key_name") or aws_cfg.get("key_name") or "").strip(),
+            ssh_host=str(data.get("ssh_host") or "").strip(),
+            modal_volume=str(data.get("modal_volume") or "").strip(),
+            references=SiteReferences.from_dict(data.get("references")),
+            metadata={str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, Mapping) else {},
+        )
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> SiteConfig:
+        """Load a :class:`SiteConfig` from a YAML or JSON file."""
+        return cls.from_dict(load_yaml_or_json(path))
+
+    @classmethod
+    def for_name_or_path(cls, spec: str | Path) -> SiteConfig:
+        """Load a site profile from a YAML/JSON path or built-in shorthand (``local``, ``slurm``)."""
+        p = Path(spec)
+        if p.is_file():
+            return cls.from_file(p)
+        key = str(spec).strip().lower()
+        if key == "local":
+            return cls.local()
+        if key == "slurm":
+            return cls.slurm_default()
+        raise FileNotFoundError(
+            f"Site profile {spec!r} not found (pass a YAML/JSON site file such as examples/sites/gcp.yaml, "
+            "or a built-in shorthand: 'local', 'slurm')"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the resolved :class:`SiteConfig` to a JSON/YAML-ready dictionary."""
+        out: dict[str, Any] = {
+            "name": self.name,
+            "provider": self.provider,
+            "compute_target": self.effective_compute_target(),
+            "runplz_target": self.effective_runplz_target(),
+            "container_profile": self.effective_container_profile(),
+            "runner_image": self.effective_runner_image(),
+            "spot": self.spot,
+            "boot_disk_gb": self.boot_disk_gb,
+            "executors": {
+                "nextflow": self.effective_nextflow_executor(),
+                "wdl": self.effective_wdl_executor(),
+                "snakemake": self.effective_snakemake_executor(),
+                "cwl": self.effective_cwl_runner(),
+            },
+        }
+        for key in (
+            "project",
+            "region",
+            "zone",
+            "service_account",
+            "network",
+            "subnet",
+            "scopes",
+            "work_bucket",
+            "results_bucket",
+            "scratch_dir",
+            "machine_type",
+            "gpu_type",
+            "slurm_partition",
+            "slurm_gpu_partition",
+            "slurm_account",
+            "slurm_host",
+            "slurm_runtime",
+            "slurm_sif_cache",
+            "aws_region",
+            "aws_key_name",
+            "ssh_host",
+            "modal_volume",
+        ):
+            val = getattr(self, key)
+            if val:
+                out[key] = val
+        if self.fallback_zones:
+            out["fallback_zones"] = list(self.fallback_zones)
+        if self.no_address:
+            out["no_address"] = True
+        if self.iap_tunnel:
+            out["iap_tunnel"] = True
+        if self.budget_usd is not None:
+            out["budget_usd"] = self.budget_usd
+        if self.max_parallel is not None:
+            out["max_parallel"] = self.max_parallel
+        refs = self.references.to_dict()
+        if refs:
+            out["references"] = refs
+        if self.metadata:
+            out["metadata"] = dict(self.metadata)
+        return out
+
+
+def classify_execution_scope(
+    engine: str,
+    pipeline_id: str,
+    site: SiteConfig | None,
+    *,
+    wdl_runner: str = "",
+) -> str:
+    """Classify whether a DAG step executes on the controller or on a Tier-A worker VM.
+
+    Controller-dispatched steps launch their own remote workers/jobs (Magnetar/OpenVax via
+    native ``runplz``, Nextflow/RAFT via ``google-batch`` or ``slurm``, Cromwell via
+    ``GCPBATCH``, Snakemake via ``googlebatch``) and must never be double-wrapped inside
+    another ``runplz`` worker container.
+
+    Parameters
+    ----------
+    engine : str
+        Catalog engine identifier (``nextflow``, ``raft``, ``wdl``, ``snakemake``,
+        ``cwl``, ``docker``, ``python``, ``runplz``).
+    pipeline_id : str
+        Canonical catalog pipeline identifier.
+    site : SiteConfig or None
+        Active site configuration, if any.
+    wdl_runner : str, optional
+        Explicit per-step WDL runner override (``"miniwdl"`` or ``"cromwell"``).
+
+    Returns
+    -------
+    str
+        Either ``"controller"`` or ``"worker"``.
+    """
+    eng = engine.strip().lower()
+    pid = pipeline_id.strip().lower()
+    if eng == "runplz" or pid in {"magnetar", "openvax"}:
+        return "controller"
+    if site is None:
+        return "worker"
+    if eng in {"nextflow", "raft"} and site.effective_nextflow_executor() in {"google-batch", "slurm"}:
+        return "controller"
+    if eng == "wdl":
+        eff_wdl = wdl_runner.strip().lower()
+        if eff_wdl == "miniwdl":
+            return "worker"
+        if eff_wdl == "cromwell" and site.provider == "gcp":
+            return "controller"
+        if not eff_wdl and site.effective_wdl_executor() == "cromwell-gcpbatch":
+            return "controller"
+        return "worker"
+    if eng == "snakemake" and site.effective_snakemake_executor() in {"googlebatch", "slurm"}:
+        return "controller"
+    return "worker"
+
+
+def render_nextflow_gcp_batch_config(
+    site: SiteConfig,
+    *,
+    sample_id: str = "",
+    experiment_name: str = "",
+) -> str:
+    """Render a shared Nextflow ``google-batch`` configuration file from ``site``.
+
+    Parameters
+    ----------
+    site : SiteConfig
+        GCP site profile supplying project, region, work bucket, spot policy, and network.
+    sample_id : str, optional
+        Sample identifier appended to the Nextflow ``workDir`` prefix.
+    experiment_name : str, optional
+        Experiment name appended to the Nextflow ``workDir`` prefix.
+
+    Returns
+    -------
+    str
+        Valid Nextflow Groovy configuration text.
+    """
+    work_dir = site.nextflow_work_dir(sample_id=sample_id, experiment_name=experiment_name)
+    spot_lit = "true" if site.spot else "false"
+    lines = [
+        f"// Auto-generated by tsarun from SiteConfig ({site.name})",
+        f"workDir = '{work_dir}'",
+        "",
+        "docker {",
+        "  enabled = true",
+        "}",
+        "",
+        "process {",
+        "  executor = 'google-batch'",
+        "  errorStrategy = { task.exitStatus in [14, 137, 143, 50001, 50003, 50006] ? 'retry' : 'finish' }",
+        "  maxRetries = 3",
+    ]
+    if site.machine_type:
+        lines.append(f"  machineType = '{site.machine_type}'")
+    lines.extend(
+        [
+            "}",
+            "",
+            "google {",
+            f"  project = '{site.project}'",
+            f"  location = '{site.region}'",
+            "  batch {",
+            f"    spot = {spot_lit}",
+            f"    bootDiskSize = '{site.boot_disk_gb}.GB'",
+        ]
+    )
+    if site.service_account:
+        lines.append(f"    serviceAccountEmail = '{site.service_account}'")
+    if site.network:
+        lines.append(f"    network = '{site.network}'")
+    if site.subnet:
+        lines.append(f"    subnetwork = '{site.subnet}'")
+    if site.no_address:
+        lines.append("    usePrivateAddress = true")
+    lines.extend(["  }", "}", ""])
+    return "\n".join(lines)
+
+
+def render_nextflow_slurm_config(site: SiteConfig) -> str:
+    """Render a shared Nextflow Slurm + Singularity/Apptainer configuration from ``site``."""
+    lines = [
+        f"// Auto-generated by tsarun from SiteConfig ({site.name})",
+        "process {",
+        "  executor = 'slurm'",
+        "  errorStrategy = 'retry'",
+        "  maxRetries = 2",
+    ]
+    if site.slurm_partition:
+        lines.append(f"  queue = '{site.slurm_partition}'")
+    if site.slurm_account:
+        lines.append(f"  clusterOptions = '--account={site.slurm_account}'")
+    lines.append("}")
+    rt = "apptainer" if site.slurm_runtime == "apptainer" else "singularity"
+    lines.extend(["", f"{rt} {{", "  enabled = true", "  autoMounts = true"])
+    if site.slurm_sif_cache:
+        lines.append(f"  cacheDir = '{site.slurm_sif_cache}'")
+    lines.extend(["}", ""])
+    return "\n".join(lines)
+
+
+def render_cromwell_gcp_batch_config(
+    site: SiteConfig,
+    *,
+    sample_id: str = "",
+    experiment_name: str = "",
+) -> str:
+    """Render a Cromwell ``GCPBATCH`` HOCON configuration file from ``site``.
+
+    Parameters
+    ----------
+    site : SiteConfig
+        GCP site profile supplying project, region, work bucket, service account, and spot flag.
+    sample_id : str, optional
+        Sample identifier appended to the Cromwell execution root prefix.
+    experiment_name : str, optional
+        Experiment name appended to the Cromwell execution root prefix.
+
+    Returns
+    -------
+    str
+        Valid Cromwell HOCON configuration text targeting ``GCPBATCH``.
+    """
+    root_uri = site.cromwell_root_uri(sample_id=sample_id, experiment_name=experiment_name)
+    sa = site.service_account or "default"
+    preempt_val = 2 if site.spot else 0
+    vpc_block = ""
+    if site.network:
+        sub_line = f'\n          subnetwork = "{site.subnet}"' if site.subnet else ""
+        vpc_block = (
+            "\n        virtual-private-cloud {\n"
+            f'          network-name = "{site.network}"{sub_line}\n'
+            "        }"
+        )
+    no_addr_line = "\n          noAddress = true" if site.no_address else ""
+    return (
+        'include required(classpath("application"))\n\n'
+        f"// Auto-generated by tsarun from SiteConfig ({site.name})\n"
+        "google {\n"
+        '  application-name = "cromwell"\n'
+        "  auths = [\n"
+        "    {\n"
+        '      name = "application-default"\n'
+        '      scheme = "application_default"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "engine {\n"
+        "  filesystems {\n"
+        "    gcs {\n"
+        '      auth = "application-default"\n'
+        "    }\n"
+        "  }\n"
+        "}\n\n"
+        "backend {\n"
+        '  default = "GCPBATCH"\n'
+        "  providers {\n"
+        "    GCPBATCH {\n"
+        '      actor-factory = "cromwell.backend.google.batch.GcpBatchBackendLifecycleActorFactory"\n'
+        "      config {\n"
+        f'        project = "{site.project}"\n'
+        f'        root = "{root_uri}"\n'
+        "        maximum-polling-interval = 600\n"
+        "        genomics {\n"
+        '          auth = "application-default"\n'
+        f'          compute-service-account = "{sa}"\n'
+        f'          location = "{site.region}"\n'
+        "        }\n"
+        "        default-runtime-attributes {\n"
+        f"          preemptible = {preempt_val}{no_addr_line}\n"
+        "        }"
+        f"{vpc_block}\n"
+        "        filesystems {\n"
+        "          gcs {\n"
+        '            auth = "application-default"\n'
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def build_magnetar_runtime_profile(site: SiteConfig) -> dict[str, Any]:
+    """Build a ``magnetar.workflow.BackendRuntimeConfig``-compatible profile dictionary.
+
+    Parameters
+    ----------
+    site : SiteConfig
+        Unified ``tsarun`` site configuration.
+
+    Returns
+    -------
+    dict[str, Any]
+        Mapping matching ``magnetar``'s exact ``BackendRuntimeConfig`` schema.
+    """
+    profile: dict[str, Any] = {
+        "backend": site.effective_runplz_target(),
+        "use_gpu": bool(site.gpu_type),
+        "max_workers": site.max_parallel or 8,
+    }
+    if site.gpu_type:
+        profile["gpu_model"] = site.gpu_type
+    if site.provider == "gcp":
+        if site.project:
+            profile["gcp_project"] = site.project
+        if site.zone:
+            profile["gcp_zone"] = site.zone
+        if site.results_bucket:
+            profile["handoff_root"] = f"{site.results_bucket.rstrip('/')}/magnetar-handoff"
+    elif site.provider == "slurm":
+        profile["slurm_runtime"] = site.slurm_runtime
+        if site.slurm_partition:
+            profile["slurm_partition"] = site.slurm_partition
+        if site.slurm_gpu_partition:
+            profile["slurm_gpu_partition"] = site.slurm_gpu_partition
+        if site.slurm_host:
+            profile["slurm_host"] = site.slurm_host
+    elif site.provider == "aws":
+        if site.aws_region:
+            profile["aws_region"] = site.aws_region
+        if site.aws_key_name:
+            profile["aws_key_name"] = site.aws_key_name
+    elif site.provider == "ssh" and site.ssh_host:
+        profile["ssh_host"] = site.ssh_host
+    elif site.provider == "modal" and site.modal_volume:
+        profile["modal_volume"] = site.modal_volume
+    if site.scratch_dir and Path(site.scratch_dir).is_absolute():
+        profile["scratch_root"] = site.scratch_dir
+    return profile
+
+
+def plan_step_remote_outputs(
+    outputs: Mapping[str, str],
+    site: SiteConfig,
+    *,
+    sample_id: str,
+    experiment_name: str,
+    step_id: str,
+) -> dict[str, str]:
+    """Compute deterministic ``gs://`` remote URIs for a step's curated outputs.
+
+    Parameters
+    ----------
+    outputs : Mapping[str, str]
+        Local output key -> local path map declared by a step.
+    site : SiteConfig
+        Active site profile (must set ``results_bucket`` to emit remote URIs).
+    sample_id : str
+        Patient/sample identifier.
+    experiment_name : str
+        Experiment name.
+    step_id : str
+        DAG step identifier.
+
+    Returns
+    -------
+    dict[str, str]
+        Output key -> ``gs://...`` URI map (empty when ``site.results_bucket`` is unset).
+    """
+    prefix = site.step_remote_prefix(sample_id, experiment_name, step_id)
+    if not prefix:
+        return {}
+    remote: dict[str, str] = {}
+    used_names: dict[str, str] = {}
+    for key, local_path in outputs.items():
+        if not local_path:
+            continue
+        if is_gcs_uri(local_path):
+            remote[key] = local_path
+            continue
+        base = Path(local_path).name or key
+        if base in used_names and used_names[base] != local_path:
+            base = f"{key}_{base}"
+        used_names[base] = local_path
+        remote[key] = f"{prefix}/{base}"
+    return remote
+
+
+def index_sidecar_uris(uri: str) -> tuple[str, ...]:
+    """Return candidate sibling index URIs (``.bai``, ``.crai``, ``.tbi``, ``.fai``) for a genomic file."""
+    low = uri.lower()
+    for suffix, idx_exts in _INDEX_SUFFIX_CANDIDATES.items():
+        if low.endswith(suffix):
+            return tuple(f"{uri}{ext}" for ext in idx_exts)
+    return ()
+
+
+def wrap_shell_with_gcs_staging(
+    shell_command: str,
+    *,
+    input_files: Mapping[str, str],
+    upstream_remote_by_local_path: Mapping[str, str],
+    local_outputs: Mapping[str, str],
+    remote_outputs: Mapping[str, str],
+    step_id: str,
+    localize_direct_gcs: bool = True,
+    generated_files: Mapping[str, str] | None = None,
+    bundle_dir: Path | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Wrap a Tier-A worker step command with auditable GCS input localization and output publication.
+
+    - Direct ``gs://`` inputs from a case manifest are localized into
+      ``${TSARUN_STAGE_DIR}/<step_id>/inputs/<basename>`` (with optional sibling index sidecars)
+      and substituted cleanly inside the step shell command.
+    - Upstream cross-stage outputs published to ``gs://`` are fetched to their expected local
+      path on demand when not already present on local disk.
+    - Curated ``local_outputs`` are published back to ``remote_outputs`` (never scratch).
+
+    Parameters
+    ----------
+    shell_command : str
+        Raw step shell command.
+    input_files : Mapping[str, str]
+        Step input map (key -> path or ``gs://`` URI).
+    upstream_remote_by_local_path : Mapping[str, str]
+        Map of upstream local output path -> published ``gs://`` URI for cross-stage handoff.
+    local_outputs : Mapping[str, str]
+        Step local output map.
+    remote_outputs : Mapping[str, str]
+        Step remote ``gs://`` output map.
+    step_id : str
+        DAG step identifier.
+
+    Returns
+    -------
+    tuple[str, dict[str, str]]
+        ``(wrapped_shell_command, staged_input_map)`` where ``staged_input_map`` maps each
+        direct ``gs://`` URI to its localized shell path expression.
+    """
+    direct_gcs_inputs: list[tuple[str, str]] = []
+    cross_stage_fetches: list[tuple[str, str]] = []
+    seen_gcs: set[str] = set()
+    seen_cross: set[str] = set()
+
+    for _k, path_str in input_files.items():
+        if not path_str:
+            continue
+        if is_gcs_uri(path_str) and path_str not in seen_gcs:
+            if localize_direct_gcs:
+                seen_gcs.add(path_str)
+                direct_gcs_inputs.append((path_str, Path(path_str.split("://", 1)[1]).name or "input"))
+        elif path_str in upstream_remote_by_local_path and path_str not in seen_cross:
+            seen_cross.add(path_str)
+            cross_stage_fetches.append((upstream_remote_by_local_path[path_str], path_str))
+
+    uploads: list[tuple[str, str]] = []
+    seen_uploads: set[tuple[str, str]] = set()
+    for key, r_uri in remote_outputs.items():
+        l_path = local_outputs.get(key, "")
+        if l_path and r_uri and not is_gcs_uri(l_path) and (l_path, r_uri) not in seen_uploads:
+            seen_uploads.add((l_path, r_uri))
+            uploads.append((l_path, r_uri))
+
+    if not direct_gcs_inputs and not cross_stage_fetches and not uploads:
+        return shell_command, {}
+
+    lines = [
+        "# --- tsarun GCS cross-stage artifact staging ---",
+        'TSARUN_STAGE_ROOT="${TSARUN_STAGE_DIR:-${RUNPLZ_SCRATCH:-/tmp/tsarun_stage}}"',
+        f'TSARUN_STEP_STAGE="${{TSARUN_STAGE_ROOT}}/{step_id}"',
+        "_tsarun_gcs_cp() {",
+        "  if command -v gcloud >/dev/null 2>&1; then",
+        '    gcloud storage cp "$@"',
+        "  else",
+        '    gsutil -m cp "$@"',
+        "  fi",
+        "}",
+    ]
+
+    staged_map: dict[str, str] = {}
+    staged_fnames: dict[str, str] = {}
+    rewritten_cmd = shell_command
+    if direct_gcs_inputs:
+        lines.append('mkdir -p "${TSARUN_STEP_STAGE}/inputs"')
+        used_basenames: set[str] = set()
+        for idx, (gcs_uri, base_name) in enumerate(direct_gcs_inputs, 1):
+            fname = base_name if base_name not in used_basenames else f"{idx}_{base_name}"
+            used_basenames.add(fname)
+            local_expr = f"${{TSARUN_STEP_STAGE}}/inputs/{fname}"
+            staged_map[gcs_uri] = local_expr
+            staged_fnames[gcs_uri] = fname
+            lines.append(
+                f'if [ ! -e "{local_expr}" ]; then _tsarun_gcs_cp {shlex.quote(gcs_uri)} "{local_expr}"; fi'
+            )
+            for idx_uri in index_sidecar_uris(gcs_uri):
+                idx_name = Path(idx_uri.split("://", 1)[1]).name
+                idx_local = f"${{TSARUN_STEP_STAGE}}/inputs/{idx_name}"
+                lines.append(
+                    f'if [ ! -e "{idx_local}" ]; then _tsarun_gcs_cp {shlex.quote(idx_uri)} "{idx_local}" 2>/dev/null || true; fi'
+                )
+            # Replace both shlex-quoted and raw occurrences of gcs_uri cleanly
+            quoted_uri = shlex.quote(gcs_uri)
+            if quoted_uri in rewritten_cmd:
+                rewritten_cmd = rewritten_cmd.replace(quoted_uri, f'"{local_expr}"')
+            if gcs_uri in rewritten_cmd:
+                rewritten_cmd = rewritten_cmd.replace(gcs_uri, f'"{local_expr}"')
+
+        if generated_files and bundle_dir is not None:
+            rewrite_py = (
+                "import json, pathlib, sys; "
+                "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'); "
+                "st = sys.argv[3]; "
+                "mp = json.loads(sys.argv[4]); "
+                "[txt := txt.replace(u, f'{st}/inputs/{f}') for u, f in mp.items()]; "
+                "pathlib.Path(sys.argv[2]).write_text(txt, encoding='utf-8')"
+            )
+            for rel_path, content in sorted(generated_files.items()):
+                matched = {u: f for u, f in staged_fnames.items() if u in content}
+                if not matched:
+                    continue
+                abs_cfg = str(bundle_dir / rel_path)
+                if abs_cfg not in rewritten_cmd:
+                    continue
+                loc_cfg_expr = f"${{TSARUN_STEP_STAGE}}/{Path(rel_path).name}"
+                lines.append(
+                    f"python3 -c {shlex.quote(rewrite_py)} "
+                    f"{shlex.quote(abs_cfg)} \"{loc_cfg_expr}\" \"${{TSARUN_STEP_STAGE}}\" "
+                    f"{shlex.quote(json.dumps(matched, sort_keys=True))}"
+                )
+                quoted_cfg = shlex.quote(abs_cfg)
+                if quoted_cfg in rewritten_cmd:
+                    rewritten_cmd = rewritten_cmd.replace(quoted_cfg, f'"{loc_cfg_expr}"')
+                if abs_cfg in rewritten_cmd:
+                    rewritten_cmd = rewritten_cmd.replace(abs_cfg, f'"{loc_cfg_expr}"')
+
+    for remote_uri, local_target in cross_stage_fetches:
+        parent_dir = str(Path(local_target).parent)
+        lines.append(
+            f'if [ ! -e {shlex.quote(local_target)} ]; then '
+            f"mkdir -p {shlex.quote(parent_dir)} && "
+            f"_tsarun_gcs_cp -r {shlex.quote(remote_uri)} {shlex.quote(local_target)}; fi"
+        )
+        for idx_uri in index_sidecar_uris(remote_uri):
+            idx_ext = idx_uri[len(remote_uri) :]
+            idx_local = f"{local_target}{idx_ext}"
+            lines.append(
+                f'if [ ! -e {shlex.quote(idx_local)} ]; then '
+                f"_tsarun_gcs_cp {shlex.quote(idx_uri)} {shlex.quote(idx_local)} 2>/dev/null || true; fi"
+            )
+
+    lines.append("")
+    lines.append(rewritten_cmd)
+
+    if uploads:
+        lines.append("")
+        lines.append("# --- Publish curated outputs to GCS results_bucket ---")
+        for l_path, r_uri in uploads:
+            lines.append(
+                f'if [ -e {shlex.quote(l_path)} ]; then '
+                f"_tsarun_gcs_cp -r {shlex.quote(l_path)} {shlex.quote(r_uri)}; fi"
+            )
+
+    return "\n".join(lines), staged_map

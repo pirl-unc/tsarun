@@ -1,0 +1,44 @@
+# Unified GCP site profile for tsarun (Google Batch + Cromwell GCPBATCH + runplz GCE workers)
+# Usage:
+#   tsarun plan --case examples/colo829/case_colo829_gcp.yaml \
+#               --experiment examples/colo829/experiment_colo829_cloud.yaml \
+#               --site examples/sites/gcp.yaml -o ./out_colo829_gcp
+name: gcp-pirl
+provider: gcp
+project: lccc-rubinsteyn-vincent-labs
+region: us-east1
+zone: us-east1-b
+fallback_zones:
+  - us-east1-c
+  - us-east1-d
+service_account: tsarun-runner@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com
+network: default
+subnet: default
+no_address: false
+scopes: storage-rw
+work_bucket: gs://pirl-tsarun-work
+results_bucket: gs://pirl-tsarun-results
+spot: true
+machine_type: n2-standard-16
+gpu_type: L4
+boot_disk_gb: 200
+budget_usd: 45.0
+max_parallel: 6
+runner_image: ghcr.io/pirl-unc/tsarun-runner:latest
+container_profile: docker
+
+executors:
+  nextflow: google-batch
+  wdl: cromwell-gcpbatch
+  snakemake: local
+  cwl: cwltool
+
+references:
+  grch38_fasta: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa
+  grch38_gtf: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.annotation.gtf
+  vep_cache: gs://pirl-omics-refs/vep_cache/115_GRCh38
+  hmf_bundle: gs://pirl-omics-refs/hmf_pipeline_resources/v3.0.1
+  lens_refs: gs://pirl-omics-refs/lens/v1.9.4
+  star_index: gs://pirl-omics-refs/star_index/GRCh38_gencode_v49
+  ensembl_cache: /refs/pyensembl
+  proteome_fasta: gs://pirl-omics-refs/GRCh38/gencode.v49.pc_translations.fa

@@ -18,6 +18,7 @@ from .preflight import run_doctor, run_preflight
 from .runners import execute_local, execute_runplz, write_script_bundle
 from .schedule import COMPUTE_TARGETS, build_compute_schedule
 from .schema import ExperimentSpec, PatientCase, normalize_sequencing, normalize_timepoints
+from .site import VALID_RUNPLZ_TARGETS, SiteConfig
 from .sniff import sniff_cached_outputs
 
 
@@ -64,11 +65,12 @@ def _format_catalog_markdown(specs: Sequence[PipelineSpec]) -> str:
     return "\n".join(lines)
 
 
-def _experiment_from_args(args: argparse.Namespace) -> ExperimentSpec:
+def _experiment_from_args(args: argparse.Namespace, *, site: SiteConfig | None = None) -> ExperimentSpec:
     if args.experiment:
         return ExperimentSpec.from_file(args.experiment)
     tp_groups = tuple(normalize_timepoints(x) for x in (args.timepoints or ()))
     seq_groups = tuple(normalize_sequencing(x) for x in (args.sequencing or ()))
+    eff_profile = args.profile or (site.effective_container_profile() if site is not None else "singularity")
     return ExperimentSpec(
         name=args.name or "cli",
         timepoint_groups=tp_groups,
@@ -79,9 +81,16 @@ def _experiment_from_args(args: argparse.Namespace) -> ExperimentSpec:
         native_tsa_pipelines=tuple(args.native_tsa or ()),
         rescore_native_with_topiary=bool(args.rescore_native_with_topiary),
         mhc_predictor=args.mhc_predictor,
-        profile=args.profile,
+        profile=eff_profile,
         run_tsamerge=not args.no_tsamerge,
     )
+
+
+def _load_site_from_args(args: argparse.Namespace) -> SiteConfig | None:
+    site_spec = getattr(args, "site", None)
+    if not site_spec:
+        return None
+    return SiteConfig.for_name_or_path(site_spec)
 
 
 def _cmd_catalog(args: argparse.Namespace) -> int:
@@ -156,14 +165,16 @@ def _load_case_from_args(args: argparse.Namespace) -> PatientCase:
 
 
 def _cmd_preflight(args: argparse.Namespace) -> int:
+    site = _load_site_from_args(args)
     case = _load_case_from_args(args)
-    experiment = _experiment_from_args(args)
-    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir))
-    pf = run_preflight(plan, case, backend=args.backend)
+    experiment = _experiment_from_args(args, site=site)
+    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir), site=site)
+    pf = run_preflight(plan, case, backend=args.backend, site=site)
     if args.json:
         print(json.dumps(pf.to_dict(), indent=2))
     else:
-        print(f"tsarun preflight — {case.sample_id} ({experiment.name}) [backend={args.backend}]")
+        site_tag = f", site={site.name}" if site is not None else ""
+        print(f"tsarun preflight — {case.sample_id} ({experiment.name}) [backend={args.backend}{site_tag}]")
         print(f"Ready: {pf.ready} | Blockers: {len(pf.blockers)} | Warnings: {len(pf.warnings)}")
         for c in pf.checks:
             if c.status != "ok" or args.verbose:
@@ -172,12 +183,21 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    site = _load_site_from_args(args)
     case = _load_case_from_args(args)
-    experiment = _experiment_from_args(args)
-    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir))
-    target = args.target or experiment.compute_target
-    max_p = args.max_parallel if args.max_parallel is not None else experiment.max_parallel
-    budget = args.budget_usd if args.budget_usd is not None else experiment.budget_usd
+    experiment = _experiment_from_args(args, site=site)
+    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir), site=site)
+    target = args.target or (site.effective_compute_target() if site is not None else experiment.compute_target)
+    max_p = (
+        args.max_parallel
+        if args.max_parallel is not None
+        else (site.max_parallel if site is not None and site.max_parallel is not None else experiment.max_parallel)
+    )
+    budget = (
+        args.budget_usd
+        if args.budget_usd is not None
+        else (experiment.budget_usd if experiment.budget_usd is not None else (site.budget_usd if site else None))
+    )
     sched = build_compute_schedule(plan, target=target, max_parallel=max_p, budget_usd=budget)
     if args.json:
         print(json.dumps(sched.to_dict(), indent=2))
@@ -187,16 +207,27 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
+    site = _load_site_from_args(args)
     case = _load_case_from_args(args)
-    experiment = _experiment_from_args(args)
+    experiment = _experiment_from_args(args, site=site)
     out_dir = Path(args.output_dir)
-    plan = plan_experiment(case, experiment, out_dir=out_dir)
+    plan = plan_experiment(case, experiment, out_dir=out_dir, site=site)
 
-    target = getattr(args, "target", None) or experiment.compute_target
+    target = getattr(args, "target", None) or (
+        site.effective_compute_target() if site is not None else experiment.compute_target
+    )
     max_p = getattr(args, "max_parallel", None)
-    eff_max_p = max_p if max_p is not None else experiment.max_parallel
+    eff_max_p = (
+        max_p
+        if max_p is not None
+        else (site.max_parallel if site is not None and site.max_parallel is not None else experiment.max_parallel)
+    )
     budget = getattr(args, "budget_usd", None)
-    eff_budget = budget if budget is not None else experiment.budget_usd
+    eff_budget = (
+        budget
+        if budget is not None
+        else (experiment.budget_usd if experiment.budget_usd is not None else (site.budget_usd if site else None))
+    )
 
     if not execute or args.backend == "script":
         summary = write_script_bundle(
@@ -206,6 +237,7 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
             target=target,
             max_parallel=eff_max_p,
             budget_usd=eff_budget,
+            site=site,
         )
     elif args.backend == "local":
         summary = execute_local(
@@ -219,15 +251,20 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
             continue_on_error=not args.fail_fast if hasattr(args, "fail_fast") else experiment.continue_on_error,
             allow_partial_merge=bool(getattr(args, "allow_partial_merge", False) or experiment.allow_partial_merge),
             quiet=bool(getattr(args, "quiet", False)),
+            site=site,
         )
     elif args.backend == "runplz":
+        eff_runplz = getattr(args, "runplz_target", None) or (
+            site.effective_runplz_target() if site is not None else "slurm"
+        )
         summary = execute_runplz(
             plan,
             out_dir=out_dir,
             case=case,
-            target_backend=args.runplz_target,
+            target_backend=eff_runplz,
             budget_usd=eff_budget,
             submit=args.submit,
+            site=site,
         )
     else:
         raise ValueError(f"Unknown backend {args.backend!r}")
@@ -236,6 +273,8 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
         print(json.dumps({"plan": plan.to_dict(), "execution": summary.to_dict()}, indent=2))
     else:
         print(f"Sample:        {plan.sample_id} ({plan.experiment_name})")
+        if site is not None:
+            print(f"Site Profile:  {site.name} ({site.provider})")
         print(f"Backend:       {summary.backend} (ok={summary.ok})")
         print(f"DAG steps:     {len(plan.steps)}")
         print(f"TSA runs:      {len(plan.tsa_runs)}")
@@ -342,6 +381,10 @@ def _add_plan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--case", required=True, help="Patient/case manifest YAML or JSON")
     p.add_argument("--experiment", help="Experiment YAML/JSON (optional if passing inline flags)")
     p.add_argument(
+        "--site",
+        help="Unified execution site profile YAML/JSON (e.g. examples/sites/gcp.yaml) or shorthand (local, slurm)",
+    )
+    p.add_argument(
         "--reuse-cache",
         action="append",
         help="Directory of cached pipeline outputs to sniff and attach as precomputed_tsa (repeatable)",
@@ -356,7 +399,7 @@ def _add_plan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--native-tsa", action="append", help="Native end-to-end TSA pipeline ID (repeatable)")
     p.add_argument("--rescore-native-with-topiary", action="store_true", help="Also schedule Topiary rescoring over native TSA reports")
     p.add_argument("--mhc-predictor", default="mhcflurry", help="Default MHC predictor for Topiary/Vaxrank")
-    p.add_argument("--profile", default="singularity", help="Container/workflow profile (singularity, docker, conda)")
+    p.add_argument("--profile", default=None, help="Container/workflow profile (singularity, docker, conda)")
     p.add_argument("--target", choices=sorted(COMPUTE_TARGETS.keys()), help="Compute target profile for scheduling & cost")
     p.add_argument("--max-parallel", type=int, help="Max concurrent steps per wave")
     p.add_argument("--budget-usd", type=float, help="Hard upper spend budget in USD")
@@ -410,7 +453,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--fail-fast", action="store_true", help="Stop scheduling new steps on first failure")
     p_run.add_argument("--allow-partial-merge", action="store_true", help="Run tsamerge on succeeded tracks even if some tracks fail")
     p_run.add_argument("--quiet", action="store_true", help="Suppress live stderr progress stream")
-    p_run.add_argument("--runplz-target", default="slurm", help="runplz target (local, slurm, gcp, aws, modal, brev, colab, ssh)")
+    p_run.add_argument(
+        "--runplz-target",
+        choices=VALID_RUNPLZ_TARGETS,
+        default=None,
+        help="runplz target (local, slurm, gcp, aws, modal, brev, colab, ssh; defaults to --site or slurm)",
+    )
     p_run.add_argument("--submit", action="store_true", help="Actually dispatch `runplz <target> runplz_app.py`")
 
     p_mon = sub.add_parser("monitor", help="Inspect live status.json or serve live HTML dashboard")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import shlex
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,13 @@ from .schema import (
     normalize_data_source,
     normalize_sequencing,
     normalize_timepoints,
+)
+from .site import (
+    SiteConfig,
+    classify_execution_scope,
+    is_gcs_uri,
+    plan_step_remote_outputs,
+    wrap_shell_with_gcs_staging,
 )
 
 TSAMERGE_MANIFEST_FIELDS: tuple[str, ...] = (
@@ -86,14 +94,18 @@ class PlannedStep:
     container_image: str = ""
     repo_url: str = ""
     notes: str = ""
+    execution_scope: str = "worker"  # controller or worker
+    remote_outputs: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "step_id": self.step_id,
             "stage": self.stage,
             "pipeline_id": self.pipeline_id,
             "display_name": self.display_name,
             "engine": self.engine,
+            "execution_scope": self.execution_scope,
             "timepoints": list(self.timepoints),
             "sequencing": list(self.sequencing),
             "depends_on": list(self.depends_on),
@@ -101,6 +113,7 @@ class PlannedStep:
             "shell_command": self.shell_command,
             "input_files": dict(self.input_files),
             "outputs": dict(self.outputs),
+            "remote_outputs": dict(self.remote_outputs),
             "generated_files": sorted(self.generated_files.keys()),
             "required_binaries": list(self.required_binaries),
             "resources": self.resources.to_dict(),
@@ -108,6 +121,9 @@ class PlannedStep:
             "repo_url": self.repo_url,
             "notes": self.notes,
         }
+        if self.env:
+            out["env"] = dict(self.env)
+        return out
 
 
 @dataclass(frozen=True)
@@ -235,6 +251,7 @@ class ExecutionPlan:
     tsa_runs: tuple[PlannedTSARun, ...]
     skipped: tuple[SkippedPlanItem, ...] = ()
     tsamerge_step_id: str = ""
+    site: dict[str, Any] = field(default_factory=dict)
 
     def step_map(self) -> dict[str, PlannedStep]:
         return {s.step_id: s for s in self.steps}
@@ -330,7 +347,7 @@ class ExecutionPlan:
         return "\n".join(lines) + "\n"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "sample_id": self.sample_id,
             "experiment_name": self.experiment_name,
             "out_dir": self.out_dir,
@@ -339,6 +356,9 @@ class ExecutionPlan:
             "skipped": [sk.to_dict() for sk in self.skipped],
             "tsamerge_step_id": self.tsamerge_step_id,
         }
+        if self.site:
+            out["site"] = dict(self.site)
+        return out
 
 
 def _slug(text: str) -> str:
@@ -396,19 +416,105 @@ def _infer_expression_source(orf_method: str, cancer_type: str) -> str:
 class _PlanBuilder:
     """Stateful internal compiler ensuring step deduplication and strict skip auditing."""
 
-    def __init__(self, case: PatientCase, experiment: ExperimentSpec, out_dir: Path) -> None:
-        self.case = case
+    def __init__(
+        self,
+        case: PatientCase,
+        experiment: ExperimentSpec,
+        out_dir: Path,
+        *,
+        site: SiteConfig | None = None,
+    ) -> None:
+        self.site = site
+        self.case = site.enrich_case(case) if site is not None else case
         self.experiment = experiment
         self.out_dir = out_dir
         self.steps: dict[str, PlannedStep] = {}
+        self.remote_by_local_path: dict[str, str] = {}
         self.tsa_runs: list[PlannedTSARun] = []
         self.seen_run_ids: set[str] = set()
         self.skipped: list[SkippedPlanItem] = []
 
-    def _add_step(self, step: PlannedStep) -> PlannedStep:
-        if step.step_id not in self.steps:
-            self.steps[step.step_id] = step
-        return self.steps[step.step_id]
+    def _add_step(self, step: PlannedStep, *, wdl_runner: str = "") -> PlannedStep:
+        if step.step_id in self.steps:
+            return self.steps[step.step_id]
+
+        scope = classify_execution_scope(step.engine, step.pipeline_id, self.site, wdl_runner=wdl_runner)
+        remote_outs: dict[str, str] = {}
+        if self.site is not None:
+            remote_outs = plan_step_remote_outputs(
+                step.outputs,
+                self.site,
+                sample_id=self.case.sample_id,
+                experiment_name=self.experiment.name,
+                step_id=step.step_id,
+            )
+
+        shell_cmd = step.shell_command
+        if step.env:
+            exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in sorted(step.env.items()))
+            shell_cmd = f"{exports}\n{shell_cmd}"
+
+        eff_inputs = dict(step.input_files)
+        if self.site is not None and scope == "worker":
+            for ref_key, ref_val in (
+                ("genome_fasta", self.case.genome_fasta),
+                ("annotation_gtf", self.case.annotation_gtf),
+                ("cram_reference", self.case.cram_reference),
+                ("germline_vcf", self.case.germline_vcf),
+            ):
+                if (
+                    ref_val
+                    and is_gcs_uri(ref_val)
+                    and ref_key not in eff_inputs
+                    and (
+                        ref_val in shell_cmd
+                        or any(ref_val in txt for txt in step.generated_files.values())
+                    )
+                ):
+                    eff_inputs[ref_key] = ref_val
+
+        if self.site is not None:
+            shell_cmd, _staged = wrap_shell_with_gcs_staging(
+                shell_cmd,
+                input_files=eff_inputs,
+                upstream_remote_by_local_path=self.remote_by_local_path,
+                local_outputs=step.outputs,
+                remote_outputs=remote_outs,
+                step_id=step.step_id,
+                localize_direct_gcs=(scope == "worker"),
+                generated_files=step.generated_files,
+                bundle_dir=self.out_dir,
+            )
+
+        final_step = PlannedStep(
+            step_id=step.step_id,
+            stage=step.stage,
+            pipeline_id=step.pipeline_id,
+            display_name=step.display_name,
+            engine=step.engine,
+            timepoints=step.timepoints,
+            sequencing=step.sequencing,
+            depends_on=step.depends_on,
+            command=step.command,
+            shell_command=shell_cmd,
+            input_files=eff_inputs,
+            outputs=step.outputs,
+            generated_files=step.generated_files,
+            required_binaries=step.required_binaries,
+            resources=step.resources,
+            container_image=step.container_image,
+            repo_url=step.repo_url,
+            notes=step.notes,
+            execution_scope=scope,
+            remote_outputs=remote_outs,
+            env=step.env,
+        )
+        self.steps[step.step_id] = final_step
+        for out_key, local_path in final_step.outputs.items():
+            r_uri = remote_outs.get(out_key)
+            if local_path and r_uri:
+                self.remote_by_local_path[local_path] = r_uri
+        return final_step
 
     def _register_run(self, run: PlannedTSARun) -> None:
         rid = run.run_id
@@ -494,6 +600,8 @@ class _PlanBuilder:
                     sequencing=(ds.sequencing,),
                     out_dir=self.out_dir,
                     profile=profile,
+                    site=self.site,
+                    experiment_name=self.experiment.name,
                 )
                 step = self._add_step(
                     PlannedStep(
@@ -515,6 +623,7 @@ class _PlanBuilder:
                         container_image=rna_spec.container_image,
                         repo_url=rna_spec.repo_url,
                         notes="Companion RNA alignment inserted automatically for RNA-aware ORF/epitope step.",
+                        env=built.env,
                     )
                 )
                 new_deps.append(step.step_id)
@@ -530,6 +639,8 @@ class _PlanBuilder:
                     sequencing=(ds.sequencing,),
                     out_dir=self.out_dir,
                     profile=profile,
+                    site=self.site,
+                    experiment_name=self.experiment.name,
                 )
                 step = self._add_step(
                     PlannedStep(
@@ -551,6 +662,7 @@ class _PlanBuilder:
                         container_image=rna_spec.container_image,
                         repo_url=rna_spec.repo_url,
                         notes="Companion ONT transcriptome alignment inserted automatically.",
+                        env=built.env,
                     )
                 )
                 new_deps.append(step.step_id)
@@ -566,6 +678,8 @@ class _PlanBuilder:
                     sequencing=(ds.sequencing,),
                     out_dir=self.out_dir,
                     profile=profile,
+                    site=self.site,
+                    experiment_name=self.experiment.name,
                 )
                 step = self._add_step(
                     PlannedStep(
@@ -587,6 +701,7 @@ class _PlanBuilder:
                         container_image=rna_spec.container_image,
                         repo_url=rna_spec.repo_url,
                         notes="Companion SMaHT DAC PacBio Kinnex RNA CWL alignment inserted automatically.",
+                        env=built.env,
                     )
                 )
                 new_deps.append(step.step_id)
@@ -803,6 +918,8 @@ class _PlanBuilder:
             out_dir=self.out_dir,
             profile=profile,
             params=params,
+            site=self.site,
+            experiment_name=self.experiment.name,
         )
         in_files: dict[str, str] = {}
         for role in ("tumor_dna", "normal_dna", "tumor_rna", "normal_rna"):
@@ -830,7 +947,9 @@ class _PlanBuilder:
                 container_image=spec.container_image,
                 repo_url=spec.repo_url,
                 notes=spec.notes,
-            )
+                env=built.env,
+            ),
+            wdl_runner=str(params.get("wdl_runner") or ""),
         )
         resolved_src = normalize_data_source(data_source or self._dataset_data_source(tps, seq))
         return dict(step.outputs), [step.step_id], spec.display_name, resolved_src, "pipeline_output", spec, ""
@@ -957,6 +1076,8 @@ class _PlanBuilder:
                     reason=orf_seq_err,
                 )
                 return
+        elif gen_spec is not None and gen_spec.id == "nexus-exacto" and working_arts.get("exacto_tsv"):
+            orf_spec = get_pipeline("exacto")
 
         epi_spec: PipelineSpec | None = None
         if epi_raw and epi_raw.lower() not in {"native", "tsamerge", "none"}:
@@ -1070,6 +1191,8 @@ class _PlanBuilder:
                     profile=profile,
                     cancer_type=cancer_type,
                     params=track.params,
+                    site=self.site,
+                    experiment_name=self.experiment.name,
                 )
                 s2_inputs = {
                     k: v
@@ -1096,13 +1219,21 @@ class _PlanBuilder:
                         container_image=orf_spec.container_image,
                         repo_url=orf_spec.repo_url,
                         notes=orf_spec.notes,
+                        env=built2.env,
                     )
                 )
                 working_arts.update(stage2_step.outputs)
                 working_deps = [stage2_step.step_id]
 
         if epi_spec is None:
-            if stage2_step is None or orf_spec is None:
+            direct_s1_orf = (
+                gen_spec is not None
+                and "orf" in gen_spec.stages
+                and bool(gen_spec.tsamerge_format)
+                and bool(working_arts.get("tsa_output"))
+                and bool(working_deps)
+            )
+            if (stage2_step is None or orf_spec is None) and not direct_s1_orf:
                 self._skip(
                     tps=tps,
                     seq=seq,
@@ -1113,34 +1244,38 @@ class _PlanBuilder:
                 )
                 return
             epi_label = "tsamerge" if epi_raw.lower() in {"", "tsamerge"} else epi_raw
+            eff_orf_spec = orf_spec if orf_spec is not None else gen_spec
+            assert eff_orf_spec is not None
+            eff_orf_name = eff_orf_spec.default_orf_method if (direct_s1_orf and stage2_step is None and gen_spec is not None and gen_spec.default_orf_method) else eff_orf_spec.display_name
+            eff_step_id = stage2_step.step_id if stage2_step is not None else working_deps[0]
             run_id = track.run_id or format_run_id(
                 genomics=gen_display,
                 data_source=resolved_src,
-                orf_method=orf_spec.display_name,
+                orf_method=eff_orf_name,
                 epitope_method=epi_label,
                 sequencing=seq,
                 timepoints=tps,
             )
-            tsa_fmt = "isovar_csv" if orf_spec.id == "isovar" else orf_spec.tsamerge_format
+            tsa_fmt = "isovar_csv" if eff_orf_spec.id == "isovar" else eff_orf_spec.tsamerge_format
             if tsa_fmt and working_arts.get("tsa_output"):
-                meta_s2 = {"pipeline_id": orf_spec.id, "engine": orf_spec.engine}
+                meta_s2 = {"pipeline_id": eff_orf_spec.id, "engine": eff_orf_spec.engine}
                 if eff_source_kind:
                     meta_s2["source_kind"] = eff_source_kind
                 self._register_run(
                     PlannedTSARun(
                         run_id=run_id,
                         sample_id=self.case.sample_id,
-                        step_id=stage2_step.step_id,
+                        step_id=eff_step_id,
                         timepoints=tps,
                         sequencing=seq,
                         data_source=resolved_src,
                         genomics=gen_display,
-                        orf_method=orf_spec.display_name,
+                        orf_method=eff_orf_name,
                         epitope_method=epi_label,
                         format=tsa_fmt,
                         file=working_arts["tsa_output"],
-                        cancer_type=cancer_type if orf_spec.id == "varcode+oncoref" else "",
-                        expression_source=_infer_expression_source(orf_spec.display_name, cancer_type),
+                        cancer_type=cancer_type if eff_orf_spec.id == "varcode+oncoref" else "",
+                        expression_source=_infer_expression_source(eff_orf_name, cancer_type),
                         metadata=meta_s2,
                     )
                 )
@@ -1172,7 +1307,9 @@ class _PlanBuilder:
             src_vcf = working_arts.get("vep_vcf") or working_arts.get("somatic_vcf", "")
             if src_vcf:
                 prep_sid = _slug(f"prep_canon_csq_{origin_slug}_{format_plus(tps)}_{format_plus(seq)}")
-                built_prep = build_canonical_csq_prep_step(step_id=prep_sid, input_vcf=src_vcf, out_dir=self.out_dir)
+                built_prep = build_canonical_csq_prep_step(
+                    step_id=prep_sid, input_vcf=src_vcf, out_dir=self.out_dir, site=self.site
+                )
                 prep_step = self._add_step(
                     PlannedStep(
                         step_id=prep_sid,
@@ -1209,6 +1346,7 @@ class _PlanBuilder:
                 step_id=prep_sid,
                 input_lens=src_lens,
                 out_dir=self.out_dir,
+                site=self.site,
             )
             lens_prep_step = self._add_step(
                 PlannedStep(
@@ -1261,6 +1399,8 @@ class _PlanBuilder:
             genomics=gen_display,
             profile=profile,
             params=track.params,
+            site=self.site,
+            experiment_name=self.experiment.name,
         )
         s3_inputs = {
             k: v
@@ -1288,6 +1428,7 @@ class _PlanBuilder:
                 container_image=epi_spec.container_image,
                 repo_url=epi_spec.repo_url,
                 notes=epi_spec.notes,
+                env=built3.env,
             )
         )
         eff_epi_display = (
@@ -1459,6 +1600,7 @@ class _PlanBuilder:
                 experiment=self.experiment,
                 runs_json_path=runs_json,
                 out_dir=self.out_dir,
+                site=self.site,
             )
             tsamerge_sid = _slug(f"s4_tsamerge_{self.case.sample_id}")
             dep_ids = tuple(dict.fromkeys(r.step_id for r in self.tsa_runs if r.step_id))
@@ -1488,6 +1630,7 @@ class _PlanBuilder:
                     resources=ResourceSpec(cpus=8, memory_gb=32, disk_gb=50),
                     repo_url="https://github.com/pirl-unc/tsamerge",
                     notes="Stage-4 harmonization, WT subtraction, germline marking, MHC rescoring, and relational provenance export.",
+                    env=built_merge.env,
                 )
             )
 
@@ -1525,6 +1668,8 @@ class _PlanBuilder:
                     out_dir=self.out_dir,
                     profile=self.experiment.profile,
                     params=self.experiment.ms_search_params,
+                    site=self.site,
+                    experiment_name=self.experiment.name,
                 )
                 ms_inputs = {
                     "custom_fasta": merge_outputs["clean_proteins_fasta"],
@@ -1550,6 +1695,7 @@ class _PlanBuilder:
                         container_image=ms_spec.container_image,
                         repo_url=ms_spec.repo_url,
                         notes="Stage-5 HLA ligandome MS search against the tsamerge custom non-redundant proteome FASTA.",
+                        env=built_ms.env,
                     )
                 )
 
@@ -1587,6 +1733,7 @@ class _PlanBuilder:
                     out_dir=self.out_dir,
                     ms_sheet="" if ms_search_step is not None else self.case.ms_sheet,
                     exact_il=self.experiment.verify_ms_exact_il,
+                    site=self.site,
                 )
                 verify_deps = (
                     (tsamerge_sid, ms_search_step.step_id)
@@ -1615,6 +1762,7 @@ class _PlanBuilder:
                         resources=ResourceSpec(cpus=4, memory_gb=16, disk_gb=10),
                         repo_url="https://github.com/pirl-unc/tsamerge",
                         notes="Stage-5 post-MS mutant-spanning QC, WT isoform artifact filtering, and MS hit attribution back to upstream tsamerge runs.",
+                        env=built_verify.env,
                     )
                 )
 
@@ -1626,6 +1774,7 @@ class _PlanBuilder:
             tsa_runs=tuple(self.tsa_runs),
             skipped=tuple(self.skipped),
             tsamerge_step_id=tsamerge_sid,
+            site=self.site.to_dict() if self.site is not None else {},
         )
 
 
@@ -1634,9 +1783,10 @@ def plan_experiment(
     experiment: ExperimentSpec,
     *,
     out_dir: str | Path = "./tsarun_out",
+    site: SiteConfig | None = None,
 ) -> ExecutionPlan:
     """Compile a :class:`PatientCase` and :class:`ExperimentSpec` into a deduplicated DAG :class:`ExecutionPlan`."""
-    return _PlanBuilder(case, experiment, Path(out_dir)).build()
+    return _PlanBuilder(case, experiment, Path(out_dir), site=site).build()
 
 
 def validate_plan_provenance(plan: ExecutionPlan, case: PatientCase | None = None) -> list[str]:

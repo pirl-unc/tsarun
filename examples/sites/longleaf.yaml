@@ -1,0 +1,30 @@
+# UNC Longleaf Slurm + Apptainer site profile for tsarun
+name: unc-longleaf
+provider: slurm
+spot: false
+max_parallel: 8
+container_profile: singularity
+scratch_dir: /work/users/tsarun/scratch
+
+slurm:
+  partition: general
+  gpu_partition: l40-gpu
+  account: pirl_lab
+  runtime: apptainer
+  sif_cache: /work/users/tsarun/sif_cache
+
+executors:
+  nextflow: slurm
+  wdl: miniwdl
+  snakemake: slurm
+  cwl: cwltool
+
+references:
+  grch38_fasta: /proj/pirl/refs/GRCh38/GRCh38.d1.vd1.fa
+  grch38_gtf: /proj/pirl/refs/GRCh38/gencode.v49.primary_assembly.annotation.gtf
+  vep_cache: /proj/pirl/refs/vep_cache/115_GRCh38
+  hmf_bundle: /proj/pirl/refs/hmf_pipeline_resources/v3.0.1
+  lens_refs: /proj/pirl/refs/lens/v1.9.4
+  star_index: /proj/pirl/refs/star_index/GRCh38_gencode_v49
+  ensembl_cache: /proj/pirl/refs/pyensembl
+  proteome_fasta: /proj/pirl/refs/GRCh38/gencode.v49.pc_translations.fa

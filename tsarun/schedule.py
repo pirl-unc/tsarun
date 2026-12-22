@@ -76,6 +76,7 @@ _DEFAULT_STEP_DURATION_S: dict[str, float] = {
     "openvax": 3600.0,
     "nexus-sr": 7200.0,
     "nexus-lr": 7200.0,
+    "nexus-exacto": 7200.0,
     "immunonx": 10800.0,
     "nf-core/sarek": 7200.0,
     "nf-core/rnaseq": 3600.0,

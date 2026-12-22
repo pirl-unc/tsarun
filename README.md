@@ -19,8 +19,8 @@ flowchart LR
 
 ## Key Capabilities
 
-1. **Curated Catalog of 51 Real Upstream & Immunopeptidomics Pipelines (`tsarun catalog`):**
-   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/rnavar`, `nf-core/viralrecon`, `nf-core/epitopeprediction`, `nf-core/mhcquant` (MS immunopeptidomics), `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+1. **Curated Catalog of 52 Real Upstream & Immunopeptidomics Pipelines (`tsarun catalog`):**
+   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/rnavar`, `nf-core/viralrecon`, `nf-core/epitopeprediction`, `nf-core/mhcquant` (MS immunopeptidomics), `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr`, `nexus-lr`, `nexus-exacto`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
    - **CWL:** NIH **SMaHT DAC** (`smaht-dac` from `smaht-dac/main-pipelines` / `calling-pipelines` for ILMN, PacBio HiFi, ONT, and cross-technology hybrid consensus tiering; `smaht-dac-rna` from `smaht-dac/rnaseq-pipelines` for Sentieon STAR/RSEM and PacBio Kinnex `pbmm2`/Iso-Seq/Pigeon).
    - **RAFT / Nextflow:** `LENS` (defaults to `immunoNX` genomics and runs its own native ORF + epitope table without requiring Topiary).
    - **Snakemake:** `ScanNeo2`, `snakemake-workflows/dna-seq-varlociraptor` (native multi-timepoint tumor/normal/relapse), `snakemake-workflows/dna-seq-neoantigen-prediction`, `WestGermanGenomeCenter/pacbio_variants`, `pTuneos`, `EGG` (`epitope_generation_gateway`).
@@ -40,6 +40,11 @@ flowchart LR
    - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `data_source`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
    - Defaults to safe **script bundle emission** (`--backend script`): writes `plan.json`, `dag.md` (with Mermaid diagram), per-pipeline samplesheets/configs under `configs/`, executable per-step scripts under `scripts/`, `run_all.sh`, and a ready-to-dispatch `runplz_app.py` (for Slurm, GCP, AWS, Modal, Brev, Colab, SSH, or local Docker).
    - Supports `--backend local` (topological subprocess execution with output-materialization resume) and `--backend runplz` (cloud/HPC dispatch).
+5. **Unified Site Profiles (`--site`) & Two-Tier Cloud Execution:**
+   - One reusable site YAML (`examples/sites/gcp.yaml`, `examples/sites/longleaf.yaml`, `examples/sites/local.yaml`) configures GCP project/region/zone/network/buckets/spot/GPUs, shared reference caches, and engine executors across every pipeline in a plan.
+   - Emits shared `configs/gcp_batch.nextflow.config` (`google-batch`) for `nf-core/*`, `Nexus`, `LENS/RAFT` (via `.raft.cfg` + `.nextflow.config`), and `nextNEOpi`, and `configs/cromwell_gcp_batch.conf` (`GCPBATCH`) for WDL pipelines (`immunoNX`, `gatk4-mutect2-wdl`, `hifi-somatic-wdl`).
+   - Distinguishes **controller-dispatched** steps (`Magnetar`/`OpenVax`, Nextflow `google-batch`/`slurm`, Cromwell `GCPBATCH`, Snakemake `googlebatch`) from **worker-dispatched** steps (`Topiary`, `Isovar`, `Vaxrank`, `Exacto`, `pVACtools`, `SMaHT-DAC` CWL, `tsamerge`) in `runplz_app.py` so cloud-native engines are never double-wrapped inside containers.
+   - Wraps cross-stage handoffs with auditable GCS (`gs://`) input localization (including `.bai`/`.crai`/`.tbi`/`.fai` index sidecars) and curated output publication to `results_bucket`.
 
 ## Quickstart
 
@@ -84,6 +89,19 @@ tsarun preflight --case examples/hcc1395/case_hcc1395_local.yaml --experiment ex
 tsarun monitor ./runs/colo829 --serve --port 8765
 tsarun report ./runs/colo829
 tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm --budget-usd 45.0
+
+# Unified GCP dry-run (Google Batch + Cromwell GCPBATCH + Magnetar + runplz GCE workers + GCS staging):
+tsarun plan \
+  --case examples/colo829/case_colo829_gcp.yaml \
+  --experiment examples/colo829/experiment_colo829_cloud.yaml \
+  --site examples/sites/gcp.yaml \
+  -o ./out_colo829_gcp
+tsarun run \
+  --case examples/colo829/case_colo829_gcp.yaml \
+  --experiment examples/colo829/experiment_colo829_cloud.yaml \
+  --site examples/sites/gcp.yaml \
+  --backend runplz \
+  -o ./out_colo829_gcp
 ```
 
 See [docs/pipeline_catalog.md](docs/pipeline_catalog.md) for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.

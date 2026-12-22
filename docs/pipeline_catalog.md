@@ -1,6 +1,6 @@
 # Upstream Pipeline Catalog
 
-`tsarun` catalogs **51** cancer genomics, ORF/proteoform reconstruction, epitope selection, end-to-end TSA/neoantigen, and downstream MS immunopeptidomics pipelines across Nextflow, CWL, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
+`tsarun` catalogs **52** cancer genomics, ORF/proteoform reconstruction, epitope selection, end-to-end TSA/neoantigen, and downstream MS immunopeptidomics pipelines across Nextflow, CWL, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
 
 Inspect or filter interactively via:
 
@@ -23,6 +23,7 @@ tsarun describe <pipeline_id>
 | `openvax` | tsa_end_to_end | genomics, orf, epitope | `runplz` | ILMN/PacBio/ONT | yes | yes | yes | `vaxrank_csv` | https://github.com/openvax/openvax |
 | `nexus-sr` | cancer_genomics | genomics | `nextflow` | ILMN | no | no | no | - | https://github.com/pirl-unc/nexus |
 | `nexus-lr` | cancer_genomics | genomics | `nextflow` | PacBio/ONT | no | no | no | - | https://github.com/pirl-unc/nexus |
+| `nexus-exacto` | orf_proteoform | genomics, orf | `nextflow` | PacBio/ONT | no | no | no | `exacto_tsv` | https://github.com/pirl-unc/nexus |
 | `immunonx` | cancer_genomics | genomics | `wdl` | ILMN | no | no | no | - | https://github.com/griffithlab/ImmunoNX_protocol |
 | `nf-core/sarek` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/sarek |
 | `nf-core/rnaseq` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/rnaseq |

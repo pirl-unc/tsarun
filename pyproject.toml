@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tsarun"
-version = "0.2.1"
+version = "0.3.0"
 description = "Meta-orchestrator and upstream pipeline catalog for short-read, long-read, and hybrid cancer genomics and tumor-specific antigen (TSA) workflows feeding tsamerge"
 readme = "README.md"
 license = {text = "Apache-2.0"}
