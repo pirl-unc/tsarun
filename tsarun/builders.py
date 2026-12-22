@@ -631,12 +631,21 @@ def build_stage1_command(
             required_binaries=("nextflow",),
         )
 
-    # --- nf-core/rnaseq, rnafusion, rnasplice ---
-    if pid in {"nf-core/rnaseq", "nf-core/rnafusion", "nf-core/rnasplice"}:
+    # --- nf-core/rnaseq, rnafusion, rnasplice, rnavar, viralrecon ---
+    if pid in {"nf-core/rnaseq", "nf-core/rnafusion", "nf-core/rnasplice", "nf-core/rnavar", "nf-core/viralrecon"}:
         sheet_csv = cfg_dir / f"{step_id}_{pid.split('/')[-1]}.csv"
-        rows = ["sample,fastq_1,fastq_2,strandedness"]
-        for idx, ds in enumerate(tumor_rna, 1):
-            rows.append(f"{label}_rna_{idx},{ds.reads_1},{ds.reads_2},auto")
+        if pid == "nf-core/rnavar":
+            rows = ["patient,sample,fastq_1,fastq_2"]
+            for idx, ds in enumerate(tumor_rna, 1):
+                rows.append(f"{case.sample_id},{label}_rna_{idx},{ds.reads_1},{ds.reads_2}")
+        elif pid == "nf-core/viralrecon":
+            rows = ["sample,fastq_1,fastq_2"]
+            for idx, ds in enumerate(tumor_rna or tumor_dna, 1):
+                rows.append(f"{label}_viral_{idx},{ds.reads_1},{ds.reads_2}")
+        else:
+            rows = ["sample,fastq_1,fastq_2,strandedness"]
+            for idx, ds in enumerate(tumor_rna, 1):
+                rows.append(f"{label}_rna_{idx},{ds.reads_1},{ds.reads_2},auto")
         cmd = [
             "nextflow",
             "run",
@@ -647,12 +656,16 @@ def build_stage1_command(
             profile,
             "--input",
             str(sheet_csv),
-            "--genome",
-            case.genome,
             "--outdir",
             str(step_out),
             "-resume",
         ]
+        if pid != "nf-core/viralrecon":
+            cmd.extend(["--genome", case.genome])
+        else:
+            cmd.extend(["--platform", "nanopore" if "ONT" in sequencing else "illumina"])
+            if extra.get("protocol"):
+                cmd.extend(["--protocol", str(extra["protocol"])])
         if pid == "nf-core/rnafusion":
             cmd.extend(["--arriba", "--starfusion"])
         outputs = {"tumor_rna_bam": str(step_out / "star_salmon" / f"{label}_rna_1.markdup.sorted.bam")}
@@ -662,11 +675,46 @@ def build_stage1_command(
             outputs["fusions_tsv"] = str(step_out / "fusioninspector" / f"{label}_rna_1.fusions.tsv")
         elif pid == "nf-core/rnasplice":
             outputs["splice_tsv"] = str(step_out / "rmats" / f"{label}_rna_1.rmats.tsv")
+        elif pid == "nf-core/rnavar":
+            outputs = {
+                "somatic_vcf": str(step_out / "variant_calling" / f"{label}_rna_1.haplotypecaller.filtered.vcf.gz"),
+                "tumor_rna_bam": str(step_out / "preprocessing" / f"{label}_rna_1.recal.bam"),
+            }
+        elif pid == "nf-core/viralrecon":
+            outputs = {
+                "somatic_vcf": str(step_out / "variants" / f"{label}_viral_1.vcf.gz"),
+                "tumor_rna_bam": str(step_out / "variants" / "bowtie2" / f"{label}_viral_1.sorted.bam"),
+                "viral_fasta": str(step_out / "consensus" / f"{label}_viral_1.consensus.fa"),
+            }
         return BuiltCommand(
             command=tuple(cmd),
             outputs=outputs,
             generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
             required_binaries=("nextflow",),
+        )
+
+    # --- Broad Institute GATK4 Mutect2 WDL ---
+    if pid == "gatk4-mutect2-wdl":
+        inputs_path = cfg_dir / f"{step_id}_mutect2_inputs.json"
+        wdl_inputs = {
+            "Mutect2.tumor_reads": td0.primary_path if td0 else "",
+            "Mutect2.tumor_reads_index": td0.bai if td0 else "",
+            "Mutect2.normal_reads": nd0.primary_path if nd0 else "",
+            "Mutect2.normal_reads_index": nd0.bai if nd0 else "",
+            "Mutect2.ref_fasta": case.genome_fasta or f"{case.genome}.fa",
+            "Mutect2.gatk_docker": spec.container_image or "broadinstitute/gatk:latest",
+        }
+        runner_bin = str(extra.get("wdl_runner") or "miniwdl")
+        wdl_file = str(extra.get("wdl_path") or "mutect2.wdl")
+        if runner_bin == "cromwell":
+            cmd = ["cromwell", "run", wdl_file, "-i", str(inputs_path)]
+        else:
+            cmd = ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)]
+        return BuiltCommand(
+            command=tuple(cmd),
+            outputs={"somatic_vcf": str(step_out / f"{label}.mutect2.filtered.vcf.gz")},
+            generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
+            required_binaries=(runner_bin,),
         )
 
     # --- nf-core/pacsomatic ---
@@ -909,8 +957,8 @@ def build_stage1_command(
             required_binaries=("nextflow",),
         )
 
-    if pid == "neodisc":
-        cfg_path = cfg_dir / f"{step_id}_neodisc.yaml"
+    if pid in {"neodisc", "seq2neo", "progeo-neo"}:
+        cfg_path = cfg_dir / f"{step_id}_{pid.replace('-', '_')}.yaml"
         cfg_obj = {
             "sample_id": label,
             "genome": case.genome,
@@ -919,14 +967,15 @@ def build_stage1_command(
             "tumor_rna": [d.to_dict() for d in tumor_rna],
             "hla_alleles": list(case.hla_alleles),
         }
+        entry_bin = {"neodisc": "neodisc", "seq2neo": "seq2neo", "progeo-neo": "progeo-neo"}[pid]
         cmd = [
             "docker",
             "run",
             "--rm",
             "-v",
             f"{out_dir}:{out_dir}",
-            spec.container_image or "bassanilab/neodisc:latest",
-            "neodisc",
+            spec.container_image or f"{entry_bin}:latest",
+            entry_bin,
             "--config",
             str(cfg_path),
             "--outdir",
@@ -937,7 +986,7 @@ def build_stage1_command(
             outputs={
                 "somatic_vcf": str(step_out / f"{label}.somatic.vcf.gz"),
                 "tumor_rna_bam": str(step_out / f"{label}.rna.bam"),
-                "tsa_output": str(step_out / f"{label}.neodisc_peptides.fa"),
+                "tsa_output": str(step_out / f"{label}.{entry_bin}_peptides.fa"),
             },
             generated_files={f"configs/{cfg_path.name}": yaml.safe_dump(cfg_obj, sort_keys=False)},
             required_binaries=("docker",),
@@ -1541,6 +1590,61 @@ def build_stage3_epitope_command(
             required_binaries=("nextflow",),
         )
 
+    if pid == "neofuse":
+        tumor_rna_ds = case.datasets_for(timepoints, "tumor_rna", sequencing)
+        tr0 = _pick_dataset(tumor_rna_ds)
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{out_dir}:{out_dir}",
+            spec.container_image or "icbi/neofuse:latest",
+            "NeoFuse",
+            "-1",
+            tr0.reads_1 if tr0 else "",
+            "-2",
+            tr0.reads_2 if tr0 else "",
+            "-d",
+            label,
+            "-o",
+            str(step_out),
+            "-n",
+            str(spec.resources.cpus),
+        ]
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={
+                "fusions_tsv": str(step_out / label / f"{label}_fusions.tsv"),
+                "tsa_output": str(step_out / label / f"{label}_filtered.tsv"),
+            },
+            required_binaries=("docker",),
+        )
+
+    if pid == "integrate-neo":
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{out_dir}:{out_dir}",
+            spec.container_image or "chrismaherlab/integrate-neo:latest",
+            "integrate-neo",
+            "--fusions",
+            artifacts.get("fusions_tsv", ""),
+            "--reference",
+            case.genome_fasta or f"{case.genome}.fa",
+            "--outdir",
+            str(step_out),
+        ]
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={"tsa_output": str(step_out / f"{label}.integrate_neo.fa")},
+            required_binaries=("docker",),
+        )
+
     if pid == "neofox":
         cmd = [
             "neofox",
@@ -1559,6 +1663,102 @@ def build_stage3_epitope_command(
         )
 
     raise ValueError(f"Unsupported Stage-3 epitope pipeline {pid!r}")
+
+
+def build_immunopeptidomics_command(
+    spec: PipelineSpec,
+    *,
+    step_id: str,
+    case: PatientCase,
+    custom_fasta: str,
+    ms_files: Sequence[str],
+    out_dir: Path,
+    profile: str = "singularity",
+    params: Mapping[str, Any] | None = None,
+) -> BuiltCommand:
+    """Build Stage-5 immunopeptidomics MS search command (``nf-core/mhcquant`` or headless ``fragpipe``)."""
+    extra = dict(params or {})
+    step_out = out_dir / "runs" / step_id
+    cfg_dir = out_dir / "configs"
+    pid = spec.id
+
+    if pid == "nf-core/mhcquant":
+        sheet_tsv = cfg_dir / f"{step_id}_mhcquant.tsv"
+        rows = ["ID\tSample\tCondition\tReplicateFileName"]
+        for idx, ms_p in enumerate(ms_files, 1):
+            rows.append(f"{idx}\t{case.sample_id}\t{extra.get('condition') or 'tumor'}\t{ms_p}")
+        cmd = [
+            "nextflow",
+            "run",
+            "nf-core/mhcquant",
+            "-r",
+            str(extra.get("version") or spec.default_version or "3.3.0"),
+            "-profile",
+            profile,
+            "--input",
+            str(sheet_tsv),
+            "--fasta",
+            custom_fasta,
+            "--outdir",
+            str(step_out),
+            "-resume",
+        ]
+        return BuiltCommand(
+            command=tuple(cmd),
+            outputs={
+                "ms_results": str(step_out),
+                "ms_peptides_tsv": str(step_out / "peptides" / f"{case.sample_id}.tsv"),
+            },
+            generated_files={f"configs/{sheet_tsv.name}": "\n".join(rows) + "\n"},
+            required_binaries=("nextflow",),
+        )
+
+    if pid == "fragpipe":
+        manifest_tsv = cfg_dir / f"{step_id}_fragpipe_manifest.fp-manifest"
+        dtype = str(extra.get("data_type") or "DIA")
+        rows = [f"{ms_p}\t{case.sample_id}\t{idx}\t{dtype}" for idx, ms_p in enumerate(ms_files, 1)]
+        wf_file = str(extra.get("workflow") or "nonspecific-HLA-DIA.workflow")
+        inner = [
+            "fragpipe",
+            "--headless",
+            "--workflow",
+            wf_file,
+            "--manifest",
+            str(manifest_tsv),
+            "--workdir",
+            str(step_out),
+            "--threads",
+            str(spec.resources.cpus),
+            "--ram",
+            str(spec.resources.memory_gb),
+        ]
+        if profile == "docker":
+            cmd = [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{out_dir}:{out_dir}",
+                spec.container_image or "nesvilab/fragpipe:local",
+                *inner,
+            ]
+            req_bins: tuple[str, ...] = ("docker",)
+        else:
+            cmd = inner
+            req_bins = ("fragpipe",)
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={
+                "ms_results": str(step_out),
+                "ms_peptides_tsv": str(step_out / case.sample_id / "peptide.tsv"),
+                "ms_psm_tsv": str(step_out / case.sample_id / "psm.tsv"),
+            },
+            generated_files={f"configs/{manifest_tsv.name}": "\n".join(rows) + "\n"},
+            required_binaries=req_bins,
+        )
+
+    raise ValueError(f"Unsupported immunopeptidomics pipeline {pid!r}")
 
 
 def build_tsamerge_command(

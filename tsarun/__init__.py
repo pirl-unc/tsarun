@@ -5,6 +5,7 @@ __version__ = "0.2.0"
 from .builders import (
     BuiltCommand,
     build_canonical_csq_prep_step,
+    build_immunopeptidomics_command,
     build_merge_bam_step,
     build_merge_vcf_step,
     build_stage1_command,
@@ -127,6 +128,7 @@ __all__ = [
     "audit_artifact",
     "build_canonical_csq_prep_step",
     "build_compute_schedule",
+    "build_immunopeptidomics_command",
     "build_merge_bam_step",
     "build_merge_vcf_step",
     "build_run_report",

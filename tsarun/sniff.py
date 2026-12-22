@@ -1048,6 +1048,37 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             confidence="high",
         )
 
+    # 12. Standalone NeoFuse fusion neoantigen table
+    if {"fusion", "fusion_peptide"} <= col_low or ({"gene1", "gene2", "fusion_peptide"} <= col_low):
+        return SniffedArtifact(
+            path=str(path),
+            pipeline_id="neofuse",
+            display_name="NeoFuse",
+            artifact_role="tsa_output",
+            tsamerge_format="nextneopi",
+            sample_id=sample,
+            sequencing=seq or ("ILMN",),
+            data_source=data_src,
+            orf_method="NeoFuse",
+            epitope_method="NeoFuse",
+            evidence=("NeoFuse fusion peptide TSV (Fusion, Fusion_Peptide)",),
+            confidence="high",
+        )
+
+    # 13. FragPipe / MSFragger immunopeptidomics peptide.tsv / psm.tsv
+    if {"peptide", "assigned modifications"} <= col_low and (
+        {"hyperscore", "peptideprophet probability", "probability"} & col_low or "spectral count" in col_low
+    ):
+        return SniffedArtifact(
+            path=str(path),
+            pipeline_id="fragpipe",
+            display_name="FragPipe/MSFragger",
+            artifact_role="ms_results",
+            sample_id=sample or path.parent.name,
+            evidence=("FragPipe/MSFragger peptide/PSM table (Peptide, Assigned Modifications, Probability/Hyperscore)",),
+            confidence="high",
+        )
+
     return None
 
 
@@ -1157,7 +1188,11 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                     path=str(dirpath),
                     pipeline_id=pid,
                     display_name=spec.display_name if spec else wf_name,
-                    artifact_role="tsa_output" if (spec and spec.has_native_epitopes) else "somatic_vcf",
+                    artifact_role=(
+                        "ms_results"
+                        if (spec and spec.category == "immunopeptidomics")
+                        else ("tsa_output" if (spec and spec.has_native_epitopes) else "somatic_vcf")
+                    ),
                     tsamerge_format=spec.tsamerge_format if spec else "",
                     sample_id=_guess_sample_from_name(dirpath.name),
                     sequencing=spec.supported_sequencing if (spec and len(spec.supported_sequencing) == 1) else (),
@@ -1310,6 +1345,43 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                     version_confidence="inferred_schema" if (dirpath / "peptide" / "manifest.json").is_file() else "unknown",
                     tool_versions=tools,
                     evidence=tuple(ev),
+                    confidence="high",
+                )
+            ]
+
+    # 6. FragPipe / MSFragger output directory (log_*.txt + peptide.tsv / psm.tsv)
+    fp_logs = sorted(dirpath.glob("log_*.txt")) + sorted(dirpath.glob("fragpipe*.log"))
+    if fp_logs or ((dirpath / "peptide.tsv").is_file() and (dirpath / "fragger.params").is_file()):
+        fp_ver = ""
+        tools_fp: dict[str, str] = {}
+        ev_fp: list[str] = []
+        for lg in fp_logs[:2]:
+            txt = lg.read_text(encoding="utf-8", errors="replace")[:16384]
+            m_fp = re.search(r"FragPipe\s+version\s+([0-9A-Za-z._-]+)", txt, re.IGNORECASE)
+            if m_fp and not fp_ver:
+                fp_ver = m_fp.group(1)
+                ev_fp.append(f"{lg.name}: FragPipe version {fp_ver}")
+            m_msf = re.search(r"MSFragger\s+version\s+([0-9A-Za-z._-]+)", txt, re.IGNORECASE)
+            if m_msf:
+                tools_fp["MSFragger"] = m_msf.group(1)
+                ev_fp.append(f"{lg.name}: MSFragger {m_msf.group(1)}")
+            m_ion = re.search(r"IonQuant\s+version\s+([0-9A-Za-z._-]+)", txt, re.IGNORECASE)
+            if m_ion:
+                tools_fp["IonQuant"] = m_ion.group(1)
+        if fp_ver or (dirpath / "fragger.params").is_file():
+            pep_tsvs = sorted(dirpath.rglob("peptide.tsv"))
+            target_p = pep_tsvs[0] if pep_tsvs else dirpath
+            return [
+                SniffedArtifact(
+                    path=str(target_p),
+                    pipeline_id="fragpipe",
+                    display_name="FragPipe/MSFragger",
+                    artifact_role="ms_results",
+                    sample_id=_guess_sample_from_name(dirpath.name),
+                    pipeline_version=fp_ver,
+                    version_confidence="exact" if fp_ver else "unknown",
+                    tool_versions=tools_fp,
+                    evidence=tuple(ev_fp) or ("FragPipe directory (fragger.params + peptide.tsv)",),
                     confidence="high",
                 )
             ]

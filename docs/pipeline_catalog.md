@@ -1,6 +1,6 @@
 # Upstream Pipeline Catalog
 
-`tsarun` catalogs **42** upstream cancer genomics, ORF/proteoform reconstruction, epitope selection, and end-to-end TSA/neoantigen pipelines across Nextflow, CWL, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
+`tsarun` catalogs **51** cancer genomics, ORF/proteoform reconstruction, epitope selection, end-to-end TSA/neoantigen, and downstream MS immunopeptidomics pipelines across Nextflow, CWL, RAFT, Snakemake, WDL, Docker/Singularity, Python, and `runplz`.
 
 Inspect or filter interactively via:
 
@@ -28,6 +28,9 @@ tsarun describe <pipeline_id>
 | `nf-core/rnaseq` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/rnaseq |
 | `nf-core/rnafusion` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/rnafusion |
 | `nf-core/rnasplice` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/rnasplice |
+| `nf-core/rnavar` | cancer_genomics | genomics | `nextflow` | ILMN | no | yes | no | - | https://github.com/nf-core/rnavar |
+| `nf-core/viralrecon` | cancer_genomics | genomics | `nextflow` | ILMN/ONT | no | yes | no | - | https://github.com/nf-core/viralrecon |
+| `gatk4-mutect2-wdl` | cancer_genomics | genomics | `wdl` | ILMN | no | yes | no | - | https://github.com/broadinstitute/gatk |
 | `nf-core/pacsomatic` | cancer_genomics | genomics | `nextflow` | PacBio | no | no | no | - | https://github.com/nf-core/pacsomatic |
 | `lrsomatic` | cancer_genomics | genomics | `nextflow` | PacBio/ONT | no | no | no | - | https://github.com/IntGenomicsLab/lrsomatic |
 | `wf-somatic-variation` | cancer_genomics | genomics | `nextflow` | ONT | no | no | no | - | https://github.com/epi2me-labs/wf-somatic-variation |
@@ -46,6 +49,8 @@ tsarun describe <pipeline_id>
 | `nf-core/epitopeprediction` | epitope_selection | orf, epitope | `nextflow` | ILMN/PacBio/ONT | yes | yes | yes | `nfcore_epitopeprediction` | https://github.com/nf-core/epitopeprediction |
 | `scanneo2` | epitope_selection | orf, epitope | `snakemake` | ILMN/PacBio/ONT | yes | no | yes | `scanneo2` | https://github.com/ylab-hi/ScanNeo2 |
 | `snaf` | epitope_selection | orf, epitope | `docker` | ILMN | no | yes | yes | `snaf` | https://github.com/frankligy/SNAF |
+| `neofuse` | epitope_selection | orf, epitope | `docker` | ILMN | no | no | yes | `nextneopi` | https://github.com/icbi-lab/NeoFuse |
+| `integrate-neo` | epitope_selection | orf, epitope | `docker` | ILMN | no | no | yes | `generic_fasta` | https://github.com/ChrisMaherLab/INTEGRATE-Neo |
 | `mupexi` | epitope_selection | orf, epitope | `docker` | ILMN/PacBio/ONT | yes | no | yes | `generic_fasta` | https://github.com/ambj/MuPeXI |
 | `neopredpipe` | epitope_selection | orf, epitope | `docker` | ILMN/PacBio/ONT | yes | yes | yes | `generic_fasta` | https://github.com/MathOnco/NeoPredPipe |
 | `ipepgen` | orf_proteoform | orf | `docker` | ILMN/PacBio/ONT | yes | no | no | `ipepgen` | https://training.galaxyproject.org |
@@ -59,6 +64,10 @@ tsarun describe <pipeline_id>
 | `ptuneos` | tsa_end_to_end | genomics, orf, epitope | `snakemake` | ILMN | no | no | yes | `generic_fasta` | https://github.com/bm2-lab/pTuneos |
 | `egg` | tsa_end_to_end | genomics, orf, epitope | `snakemake` | ILMN | no | no | yes | `generic_fasta` | https://github.com/fhaive/epitope_generation_gateway |
 | `dna-seq-neoantigen-prediction` | tsa_end_to_end | genomics, orf, epitope | `snakemake` | ILMN | no | yes | yes | `generic_fasta` | https://github.com/snakemake-workflows/dna-seq-neoantigen-prediction |
+| `seq2neo` | tsa_end_to_end | genomics, orf, epitope | `docker` | ILMN | no | no | yes | `generic_fasta` | https://github.com/XSLiuLab/Seq2Neo |
+| `progeo-neo` | tsa_end_to_end | genomics, orf, epitope, immunopeptidomics | `docker` | ILMN | no | no | yes | `generic_fasta` | https://github.com/kbvstmd/ProGeo-neo2.0 |
+| `nf-core/mhcquant` | immunopeptidomics | immunopeptidomics | `nextflow` | ILMN/PacBio/ONT | yes | yes | no | - | https://github.com/nf-core/mhcquant |
+| `fragpipe` | immunopeptidomics | immunopeptidomics | `docker` | ILMN/PacBio/ONT | yes | yes | no | - | https://github.com/Nesvilab/FragPipe |
 
 ## Cross-Wiring Rules
 

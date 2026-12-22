@@ -204,3 +204,72 @@ def test_sniff_topiary_exact_header_and_tsamerge_bundle(tmp_path: Path) -> None:
     assert b_rep.artifacts[0].pipeline_id == "tsamerge"
     assert b_rep.artifacts[0].pipeline_version == "0.6.14"
     assert b_rep.artifacts[0].version_confidence == "exact"
+
+
+def test_sniff_fragpipe_mhcquant_neofuse_and_immunopeptidomics_builders(tmp_path: Path) -> None:
+    from tsarun.builders import build_immunopeptidomics_command
+    from tsarun.catalog import get_pipeline
+
+    # 1. FragPipe run dir with exact log versions + peptide.tsv
+    fp_dir = tmp_path / "COLO829_fragpipe"
+    (fp_dir / "COLO829").mkdir(parents=True)
+    (fp_dir / "log_2026-12-21.txt").write_text(
+        "FragPipe version 23.0\nMSFragger version 4.2\nIonQuant version 1.11.9\n",
+        encoding="utf-8",
+    )
+    (fp_dir / "COLO829" / "peptide.tsv").write_text(
+        "Peptide\tAssigned Modifications\tProbability\tSpectral Count\nGLATEKSRW\t\t0.99\t4\n",
+        encoding="utf-8",
+    )
+    fp_rep = sniff_cached_outputs(fp_dir)
+    assert len(fp_rep.artifacts) == 1
+    assert fp_rep.artifacts[0].pipeline_id == "fragpipe"
+    assert fp_rep.artifacts[0].artifact_role == "ms_results"
+    assert fp_rep.artifacts[0].pipeline_version == "23.0"
+    assert fp_rep.artifacts[0].tool_versions["MSFragger"] == "4.2"
+
+    # 2. nf-core/mhcquant run dir
+    mq_dir = tmp_path / "COLO829_mhcquant"
+    (mq_dir / "pipeline_info").mkdir(parents=True)
+    (mq_dir / "pipeline_info" / "nf_core_mhcquant_software_mqc_versions.yml").write_text(
+        "COMET:\n  comet: 2024.01\nWorkflow:\n  nf-core/mhcquant: 3.3.0\n  Nextflow: 25.10.4\n",
+        encoding="utf-8",
+    )
+    mq_rep = sniff_cached_outputs(mq_dir)
+    assert mq_rep.artifacts[0].pipeline_id == "nf-core/mhcquant"
+    assert mq_rep.artifacts[0].artifact_role == "ms_results"
+    assert mq_rep.artifacts[0].pipeline_version == "3.3.0"
+
+    # 3. Standalone NeoFuse TSV
+    nf_tsv = tmp_path / "COLO829_neofuse_filtered.tsv"
+    nf_tsv.write_text("Fusion\tFusion_Peptide\tIC50\nBCR--ABL1\tSSKALQRPV\t18.2\n", encoding="utf-8")
+    nf_hit = sniff_file(nf_tsv)
+    assert nf_hit is not None
+    assert nf_hit.pipeline_id == "neofuse"
+    assert nf_hit.orf_method == "NeoFuse"
+
+    # 4. Immunopeptidomics builders for nf-core/mhcquant and headless FragPipe
+    case = PatientCase(sample_id="COLO829")
+    cmd_mq = build_immunopeptidomics_command(
+        get_pipeline("nf-core/mhcquant"),
+        step_id="s5_mhcquant_colo829",
+        case=case,
+        custom_fasta="/bundle/COLO829_clean_nonredundant_proteins.fasta",
+        ms_files=["/ms/rep1.mzML", "/ms/rep2.mzML"],
+        out_dir=tmp_path,
+    )
+    assert "nf-core/mhcquant" in cmd_mq.command
+    assert "--fasta" in cmd_mq.command
+    assert any(k.endswith("_mhcquant.tsv") for k in cmd_mq.generated_files)
+
+    cmd_fp = build_immunopeptidomics_command(
+        get_pipeline("fragpipe"),
+        step_id="s5_fragpipe_colo829",
+        case=case,
+        custom_fasta="/bundle/COLO829_clean_nonredundant_proteins.fasta",
+        ms_files=["/ms/rep1.mzML"],
+        out_dir=tmp_path,
+        profile="local",
+    )
+    assert "--headless" in cmd_fp.command
+    assert any(k.endswith(".fp-manifest") for k in cmd_fp.generated_files)

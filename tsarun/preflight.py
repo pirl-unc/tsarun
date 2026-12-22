@@ -60,6 +60,7 @@ _CORE_BINARIES: tuple[str, ...] = (
     "raft",
     "nexus",
     "exacto",
+    "fragpipe",
     "magnetar",
     "openvax",
     "runplz",

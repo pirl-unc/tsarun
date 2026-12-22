@@ -18,13 +18,13 @@ flowchart LR
 
 ## Key Capabilities
 
-1. **Curated Catalog of 42 Real Upstream Pipelines (`tsarun catalog`):**
-   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/epitopeprediction`, `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+1. **Curated Catalog of 51 Real Upstream & Immunopeptidomics Pipelines (`tsarun catalog`):**
+   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/rnavar`, `nf-core/viralrecon`, `nf-core/epitopeprediction`, `nf-core/mhcquant` (MS immunopeptidomics), `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
    - **CWL:** NIH **SMaHT DAC** (`smaht-dac` from `smaht-dac/main-pipelines` / `calling-pipelines` for ILMN, PacBio HiFi, ONT, and cross-technology hybrid consensus tiering; `smaht-dac-rna` from `smaht-dac/rnaseq-pipelines` for Sentieon STAR/RSEM and PacBio Kinnex `pbmm2`/Iso-Seq/Pigeon).
    - **RAFT / Nextflow:** `LENS` (defaults to `immunoNX` genomics and runs its own native ORF + epitope table without requiring Topiary).
    - **Snakemake:** `ScanNeo2`, `snakemake-workflows/dna-seq-varlociraptor` (native multi-timepoint tumor/normal/relapse), `snakemake-workflows/dna-seq-neoantigen-prediction`, `WestGermanGenomeCenter/pacbio_variants`, `pTuneos`, `EGG` (`epitope_generation_gateway`).
-   - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `PacificBiosciences/HiFi-somatic-WDL`.
-   - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`.
+   - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `gatk4-mutect2-wdl` (`broadinstitute/gatk`), `PacificBiosciences/HiFi-somatic-WDL`.
+   - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `NeoFuse`, `INTEGRATE-Neo`, `Seq2Neo`, `ProGeo-neo`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`, and `FragPipe/MSFragger` (headless MS immunopeptidomics feeding `tsamerge verify-ms`).
 2. **Automatic Cross-Wiring & Stage Deduplication:**
    - Run Stage-1 genomics **once** (e.g., `Magnetar` or `nf-core/oncoanalyser` or `Nexus`), then fan out its materialized VCFs, RNA BAMs, fusions, and HLA calls into `varcode`, `varcode+oncoref`, `Isovar`, `Exacto`, `pVACtools`, and `Topiary`.
    - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id`.

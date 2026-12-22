@@ -368,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_cat = sub.add_parser("catalog", help="List and filter registered upstream genomics & TSA pipelines")
-    p_cat.add_argument("--stage", choices=("genomics", "orf", "epitope"))
+    p_cat.add_argument("--stage", choices=("genomics", "orf", "epitope", "immunopeptidomics"))
     p_cat.add_argument("--engine")
     p_cat.add_argument("--category")
     p_cat.add_argument("--sequencing")
