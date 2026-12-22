@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import shlex
 import subprocess
@@ -320,6 +321,67 @@ def _step_outputs_exist(step: PlannedStep) -> bool:
     return True
 
 
+def _compute_step_fingerprint(step: PlannedStep) -> dict[str, Any]:
+    """Compute a deterministic provenance fingerprint over step command, generated configs, and local inputs."""
+    h = hashlib.sha256()
+    h.update(step.shell_command.encode("utf-8"))
+    for k in sorted(step.generated_files):
+        h.update(b"\x00")
+        h.update(k.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(step.generated_files[k].encode("utf-8"))
+    input_stats: dict[str, dict[str, int]] = {}
+    for k in sorted(step.input_files):
+        p_str = step.input_files[k]
+        p = Path(p_str)
+        if p.exists() and p.is_file():
+            st = p.stat()
+            input_stats[p_str] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return {
+        "schema": "tsarun.step_fingerprint.v1",
+        "step_id": step.step_id,
+        "pipeline_id": step.pipeline_id,
+        "command_sha256": h.hexdigest(),
+        "inputs": input_stats,
+    }
+
+
+def _write_step_fingerprint(step: PlannedStep, logs_dir: Path) -> None:
+    fp_path = logs_dir / f"{step.step_id}.fingerprint.json"
+    try:
+        fp_path.write_text(json.dumps(_compute_step_fingerprint(step), indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _can_reuse_cached_step(step: PlannedStep, logs_dir: Path) -> tuple[bool, str]:
+    """Verify cached outputs are both materialized AND provenance-fresh (matching command, configs, and inputs)."""
+    if not _step_outputs_exist(step):
+        return False, "missing outputs"
+    fp_path = logs_dir / f"{step.step_id}.fingerprint.json"
+    cur = _compute_step_fingerprint(step)
+    if fp_path.is_file():
+        try:
+            prev = json.loads(fp_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False, "unreadable fingerprint sidecar"
+        if prev.get("command_sha256") != cur["command_sha256"]:
+            return False, "stale cache: command or generated config changed"
+        prev_inputs = prev.get("inputs") or {}
+        for p_str, cur_stat in cur["inputs"].items():
+            old_stat = prev_inputs.get(p_str)
+            if old_stat != cur_stat:
+                return False, f"stale cache: input file changed ({Path(p_str).name})"
+        return True, "Outputs materialized & fingerprint verified"
+
+    # Legacy/pre-existing output without fingerprint sidecar: verify outputs are no older than local inputs
+    out_mtimes = [Path(p).stat().st_mtime_ns for p in step.outputs.values() if Path(p).is_file()]
+    in_mtimes = [v["mtime_ns"] for v in cur["inputs"].values()]
+    if out_mtimes and in_mtimes and min(out_mtimes) < max(in_mtimes):
+        return False, "stale cache: local input newer than existing output"
+    return True, "Outputs already materialized"
+
+
 def _tail_nonempty_line(path: Path) -> str:
     if not path.is_file():
         return ""
@@ -382,6 +444,7 @@ def _run_single_step(
     last_line = _tail_nonempty_line(stderr_path) or _tail_nonempty_line(stdout_path)
 
     if proc.returncode == 0:
+        _write_step_fingerprint(step, logs_dir)
         monitor.update_step(
             step.step_id,
             "succeeded",
@@ -566,20 +629,22 @@ def execute_local(
                     if not deps_ready:
                         continue
 
-                    # Check resume cache before taking a worker slot
-                    if resume and _step_outputs_exist(step):
-                        pending.remove(sid)
-                        succeeded_steps.add(sid)
-                        monitor.update_step(sid, "cached", returncode=0, duration_s=0.0, message="Outputs already materialized")
-                        receipts_by_id[sid] = StepReceipt(
-                            step_id=sid,
-                            status="skipped_existing",
-                            returncode=0,
-                            command=step.shell_command,
-                            message="All expected outputs already exist",
-                        )
-                        made_progress = True
-                        continue
+                    # Check provenance-safe resume cache before taking a worker slot
+                    if resume:
+                        can_reuse, cache_reason = _can_reuse_cached_step(step, logs_dir)
+                        if can_reuse:
+                            pending.remove(sid)
+                            succeeded_steps.add(sid)
+                            monitor.update_step(sid, "cached", returncode=0, duration_s=0.0, message=cache_reason)
+                            receipts_by_id[sid] = StepReceipt(
+                                step_id=sid,
+                                status="skipped_existing",
+                                returncode=0,
+                                command=step.shell_command,
+                                message=cache_reason,
+                            )
+                            made_progress = True
+                            continue
 
                     if len(in_flight) < max(1, max_parallel):
                         pending.remove(sid)

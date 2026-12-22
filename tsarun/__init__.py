@@ -31,6 +31,7 @@ from .planner import (
     PlannedTSARun,
     SkippedPlanItem,
     plan_experiment,
+    validate_plan_provenance,
 )
 from .preflight import (
     CheckItem,
@@ -84,6 +85,7 @@ from .schema import (
     normalize_timepoints,
 )
 from .sniff import (
+    SanityWarning,
     SniffedArtifact,
     SniffReport,
     sniff_cached_outputs,
@@ -114,6 +116,7 @@ __all__ = [
     "ResourceSpec",
     "RunMonitor",
     "RunReport",
+    "SanityWarning",
     "ScheduledStep",
     "SequencingDataset",
     "SkippedPlanItem",
@@ -161,6 +164,7 @@ __all__ = [
     "serve_dashboard",
     "sniff_cached_outputs",
     "sniff_file",
+    "validate_plan_provenance",
     "write_run_report",
     "write_script_bundle",
 ]

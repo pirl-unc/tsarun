@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .planner import ExecutionPlan
+from .planner import ExecutionPlan, validate_plan_provenance
 from .schema import PatientCase
 
 _BGZF_EOF_BLOCK = bytes.fromhex(
@@ -394,6 +394,22 @@ def run_preflight(
             )
     except OSError:
         pass
+
+    # 4. Formal plan provenance & DAG invariant audit
+    prov_issues = validate_plan_provenance(plan, case)
+    if prov_issues:
+        for issue in prov_issues:
+            checks.append(CheckItem(name="provenance_invariant", kind="provenance", status="blocker", detail=issue))
+            blockers.append(f"Provenance invariant failed: {issue}")
+    else:
+        checks.append(
+            CheckItem(
+                name="provenance_invariant",
+                kind="provenance",
+                status="ok",
+                detail=f"All {len(plan.tsa_runs)} planned run(s) passed DAG & provenance sanity checks",
+            )
+        )
 
     return PreflightReport(
         python_version=sys.version.split()[0],

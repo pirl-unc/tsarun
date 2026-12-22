@@ -327,7 +327,12 @@ def _cmd_sniff(args: argparse.Namespace) -> int:
         print(sep.join("-" * widths[i] for i in range(len(headers))))
         for row in rows:
             print(sep.join(row[i].ljust(widths[i]) for i in range(len(headers))))
-        print(f"\nIdentified: {len(rep.artifacts)} artifact(s) | Unrecognized: {len(rep.unrecognized_files)}")
+        print(
+            f"\nIdentified: {len(rep.artifacts)} artifact(s) | Sanity warnings: {len(rep.sanity_warnings)} | "
+            f"Unrecognized: {len(rep.unrecognized_files)}"
+        )
+        for w in rep.sanity_warnings:
+            print(f"  [{w.severity.upper():7s}] {w.code}: {w.message} ({Path(w.path).name})")
         if args.write_case:
             print(f"Wrote discovered PatientCase manifest -> {args.write_case}")
     return 0

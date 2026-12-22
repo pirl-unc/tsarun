@@ -149,9 +149,14 @@ def test_sniff_directory_and_file_level_versions_and_schemas(tmp_path: Path) -> 
     assert truth_vcf.artifact_role == "vep_vcf"
 
     ds_vcf = next(a for a in rep.artifacts if a.path.endswith("COLO829_deepsomatic.vcf"))
-    assert ds_vcf.pipeline_id == "nf-core/pacsomatic"
+    # Single-caller DeepSomatic VCF without wrapper logs must NOT guess a single wrapper workflow!
+    assert ds_vcf.pipeline_id == "unknown"
     assert ds_vcf.pipeline_version == "deepsomatic 1.8.0"
     assert ds_vcf.version_confidence == "exact"
+    assert {"magnetar", "nf-core/pacsomatic", "hifi-somatic-wdl", "nexus-lr"} <= set(ds_vcf.candidate_pipelines)
+    assert any(w.code == "AMBIGUOUS_WRAPPER_PIPELINE" and "deepsomatic 1.8.0" in w.message for w in rep.sanity_warnings)
+    # Duplicate Isovar versions in same dir emit DUPLICATE_PIPELINE_OUTPUT sanity warning
+    assert any(w.code == "DUPLICATE_PIPELINE_OUTPUT" and "isovar" in w.message for w in rep.sanity_warnings)
 
     # Verify PatientCase.from_cached_dir + planner propagation of pipeline_version into tsamerge runs.json!
     case = PatientCase.from_cached_dir(root, sample_id="COLO829", cancer_type="SKCM")
@@ -273,3 +278,134 @@ def test_sniff_fragpipe_mhcquant_neofuse_and_immunopeptidomics_builders(tmp_path
     )
     assert "--headless" in cmd_fp.command
     assert any(k.endswith(".fp-manifest") for k in cmd_fp.generated_files)
+
+
+def test_adversarial_provenance_sanity_checks_and_stale_cache_invalidation(tmp_path: Path) -> None:
+    import pytest
+
+    from tsarun.planner import ExecutionPlan, PlannedStep, PlannedTSARun, validate_plan_provenance
+    from tsarun.runners import execute_local
+
+    # 1. Word-boundary sequencing check: 'Protein_start' / 'western' in VCF must NOT falsely tag ILMN
+    vcf_wb = tmp_path / "S1_somatic.vcf"
+    vcf_wb.write_text(
+        '##fileformat=VCFv4.2\n##INFO=<ID=CSQ,Number=.,Type=String,Description="Protein_start|western">\n'
+        "##source=PURPLE_4.0.1\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        encoding="utf-8",
+    )
+    hit_wb = sniff_file(vcf_wb)
+    assert hit_wb is not None
+    assert hit_wb.sequencing == ()
+    assert hit_wb.pipeline_id == "nf-core/oncoanalyser"
+    assert hit_wb.pipeline_version == "purple 4.0.1"
+
+    # 2. Mixed-sample directory guard + header-only / truncated artifact + sequencing conflict warnings
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    (mixed_dir / "COLO829.lens.base_report.tsv").write_text(
+        "candidate_id\tpeptide\tpep_context\tantigen_source\nC1\tGLATEKSRW\tGLATEKSRWSG\tSNV\n",
+        encoding="utf-8",
+    )
+    (mixed_dir / "HCC1395.lens.base_report.tsv").write_text(
+        "candidate_id\tpeptide\tpep_context\tantigen_source\n",  # header only -> 0 rows!
+        encoding="utf-8",
+    )
+    (mixed_dir / "COLO829_pacbio.lens.base_report.tsv").write_text(
+        "candidate_id\tpeptide\tpep_context\tantigen_source\nC1\tGLATEKSRW\tGLATEKSRWSG\tSNV\n",
+        encoding="utf-8",
+    )
+    m_rep = sniff_cached_outputs(mixed_dir)
+    codes = {w.code for w in m_rep.sanity_warnings}
+    assert "MULTI_SAMPLE_MIXED" in codes
+    assert "EMPTY_OR_TRUNCATED_ARTIFACT" in codes
+    assert "SEQUENCING_CONFLICT" in codes  # PacBio on ILMN-only LENS!
+    # Must refuse silently mixing COLO829 + HCC1395 when sample_id is omitted
+    with pytest.raises(ValueError, match="Multiple distinct samples detected"):
+        m_rep.to_patient_case()
+    # Explicit sample_id succeeds cleanly
+    colo_case = m_rep.to_patient_case(sample_id="COLO829")
+    assert colo_case.sample_id == "COLO829"
+
+    # 3. validate_plan_provenance catches duplicate files, invalid run_id, and contradictory expression_source
+    bad_plan = ExecutionPlan(
+        sample_id="S1",
+        experiment_name="bad",
+        out_dir=str(tmp_path),
+        steps=(),
+        tsa_runs=(
+            PlannedTSARun(
+                run_id="bad=id",
+                sample_id="S1",
+                step_id="",
+                timepoints=("T0",),
+                sequencing=("ILMN",),
+                genomics="precomputed",
+                orf_method="varcode",
+                epitope_method="Topiary",
+                format="topiary_fragments",
+                file="/x/a.tsv",
+                expression_source="patient_rna",
+                precomputed=True,
+                metadata={"source_kind": "truthset"},
+            ),
+            PlannedTSARun(
+                run_id="dup_file_run",
+                sample_id="S1",
+                step_id="",
+                timepoints=("T0",),
+                sequencing=("ILMN",),
+                genomics="",
+                orf_method="varcode+oncoref",
+                epitope_method="Topiary",
+                format="topiary_fragments",
+                file="/x/a.tsv",
+                precomputed=True,
+            ),
+        ),
+    )
+    p_issues = validate_plan_provenance(bad_plan)
+    assert any("Invalid run_id" in i for i in p_issues)
+    assert any("Duplicate input file" in i for i in p_issues)
+    assert any("bogus 'precomputed'" in i for i in p_issues)
+    assert any("DNA-only orf_method='varcode'" in i for i in p_issues)
+    assert any("without cancer_type" in i for i in p_issues)
+
+    # 4. Stale resume cache invalidation when command OR local input file changes!
+    in_file = tmp_path / "input.vcf"
+    in_file.write_text("v1\n", encoding="utf-8")
+    out_file = tmp_path / "run_cache_test" / "out.tsv"
+
+    def _make_plan(cmd_tag: str) -> ExecutionPlan:
+        st = PlannedStep(
+            step_id="s_cache_step",
+            stage="epitope",
+            pipeline_id="topiary",
+            display_name="Topiary",
+            engine="python",
+            timepoints=("T0",),
+            sequencing=("ILMN",),
+            depends_on=(),
+            command=("bash", "-c", cmd_tag),
+            shell_command=f"mkdir -p {out_file.parent} && printf '{cmd_tag}\\n' > {out_file}",
+            input_files={"somatic_vcf": str(in_file)},
+            outputs={"tsa_output": str(out_file)},
+        )
+        return ExecutionPlan("S1", "cache_test", str(tmp_path / "run_cache_test"), (st,), ())
+
+    run1 = execute_local(_make_plan("run_v1"), out_dir=tmp_path / "run_cache_test", resume=True, quiet=True)
+    assert run1.receipts[0].status == "succeeded"
+    assert (tmp_path / "run_cache_test" / "logs" / "s_cache_step.fingerprint.json").is_file()
+
+    # Same command & unchanged input -> cache hit!
+    run2 = execute_local(_make_plan("run_v1"), out_dir=tmp_path / "run_cache_test", resume=True, quiet=True)
+    assert run2.receipts[0].status == "skipped_existing"
+
+    # Mutated command -> stale cache MUST invalidate and re-run!
+    run3 = execute_local(_make_plan("run_v2"), out_dir=tmp_path / "run_cache_test", resume=True, quiet=True)
+    assert run3.receipts[0].status == "succeeded"
+    assert out_file.read_text(encoding="utf-8").strip() == "run_v2"
+
+    # Mutated input file size -> stale cache MUST invalidate and re-run!
+    in_file.write_text("v2_longer_input_content\n", encoding="utf-8")
+    run4 = execute_local(_make_plan("run_v2"), out_dir=tmp_path / "run_cache_test", resume=True, quiet=True)
+    assert run4.receipts[0].status == "succeeded"

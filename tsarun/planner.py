@@ -1413,3 +1413,85 @@ def plan_experiment(
 ) -> ExecutionPlan:
     """Compile a :class:`PatientCase` and :class:`ExperimentSpec` into a deduplicated DAG :class:`ExecutionPlan`."""
     return _PlanBuilder(case, experiment, Path(out_dir)).build()
+
+
+def validate_plan_provenance(plan: ExecutionPlan, case: PatientCase | None = None) -> list[str]:
+    """Audit provenance & DAG invariants on a compiled :class:`ExecutionPlan` before execution.
+
+    Returns a list of human-readable provenance/DAG invariant violations (empty when airtight).
+    """
+    issues: list[str] = []
+    step_by_id = plan.step_map()
+
+    # 1. Acyclic DAG + valid depends_on references
+    try:
+        plan.topological_steps()
+    except ValueError as exc:
+        issues.append(str(exc))
+
+    for step in plan.steps:
+        for dep in step.depends_on:
+            if dep not in step_by_id:
+                issues.append(f"Step {step.step_id!r} depends on missing step {dep!r}")
+
+    # 2. PlannedTSARun uniqueness, ID validity, step linkage, and semantic consistency
+    seen_rids: set[str] = set()
+    seen_sources: dict[tuple[str, str, str], str] = {}
+    dna_only_orfs = {"varcode", "epytope", "varlociraptor"}
+    rna_inherent_orfs = {"isovar", "exacto", "lens", "pvacfuse", "pvacsplice", "neofuse", "snaf", "scanneo2", "ipepgen"}
+
+    for run in plan.tsa_runs:
+        if not run.run_id or any(ch in run.run_id for ch in (",", ";", "=", " ", "\t")):
+            issues.append(f"Invalid run_id {run.run_id!r} (must be non-empty and free of ',', ';', '=', whitespace)")
+        if run.run_id in seen_rids:
+            issues.append(f"Duplicate PlannedTSARun.run_id: {run.run_id!r}")
+        seen_rids.add(run.run_id)
+
+        if not run.timepoints:
+            issues.append(f"Run {run.run_id!r} has empty timepoints")
+        if not run.file or not run.format:
+            issues.append(f"Run {run.run_id!r} requires non-empty file and format")
+
+        src_key = (run.file, run.format, run.metadata_file)
+        if src_key in seen_sources:
+            issues.append(
+                f"Duplicate input file/format mapped to multiple runs: {seen_sources[src_key]!r} and {run.run_id!r} -> {run.file}"
+            )
+        else:
+            seen_sources[src_key] = run.run_id
+
+        if not run.precomputed:
+            if not run.step_id or run.step_id not in step_by_id:
+                issues.append(f"Fresh run {run.run_id!r} references missing producing step {run.step_id!r}")
+            else:
+                prod = step_by_id[run.step_id]
+                if run.file not in set(prod.outputs.values()):
+                    issues.append(
+                        f"Fresh run {run.run_id!r} file {run.file!r} is not a declared output of step {prod.step_id!r}"
+                    )
+                if prod.timepoints and run.timepoints != prod.timepoints:
+                    issues.append(
+                        f"Run {run.run_id!r} timepoints {run.timepoints} disagree with step {prod.step_id!r} {prod.timepoints}"
+                    )
+                if prod.sequencing and run.sequencing != prod.sequencing:
+                    issues.append(
+                        f"Run {run.run_id!r} sequencing {run.sequencing} disagrees with step {prod.step_id!r} {prod.sequencing}"
+                    )
+
+        # Semantic provenance sanity checks
+        if run.metadata.get("source_kind") == "truthset" and run.genomics.lower() == "precomputed":
+            issues.append(f"Truthset run {run.run_id!r} should leave genomics='' rather than bogus 'precomputed'")
+
+        orf_low = run.orf_method.strip().lower()
+        expr_low = run.expression_source.strip().lower()
+        if orf_low == "varcode+oncoref" and not run.cancer_type:
+            issues.append(f"Run {run.run_id!r} uses varcode+oncoref without cancer_type")
+        if orf_low in dna_only_orfs and expr_low == "patient_rna":
+            issues.append(f"Run {run.run_id!r} has DNA-only orf_method={run.orf_method!r} with expression_source='patient_rna'")
+        if orf_low in rna_inherent_orfs and expr_low in {"none", "dna_only"}:
+            issues.append(f"Run {run.run_id!r} has RNA-backed orf_method={run.orf_method!r} with expression_source={expr_low!r}")
+
+    if case is not None and plan.sample_id != case.sample_id:
+        issues.append(f"Plan sample_id {plan.sample_id!r} disagrees with case.sample_id {case.sample_id!r}")
+
+    return issues

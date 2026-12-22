@@ -110,14 +110,30 @@ def _guess_sample_from_name(name: str) -> str:
     return stem.strip("._-")
 
 
+_ILMN_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ilmn|illumina|short[_-]read|wes|srr8615617|bwa[-_]?mem2?)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_PACBIO_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:pacbio|kinnex|hifi|pbmm2|isoseq|flnc|mas[-_]?iso|skera[-_]?split)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_ONT_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ont|nanopore|promethion|minion|drna|dorado|guppy|clairs|map[-_]ont)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_CWL_PG_RE = re.compile(r"/var/lib/cwl|\bcwltool\b|\btibanna\b|\btoil-cwl-runner\b", re.IGNORECASE)
+_BGZF_EOF_BLOCK = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
 def _infer_sequencing_from_text(text: str) -> tuple[str, ...]:
-    low = text.lower()
+    """Infer sequencing technologies using strict token boundaries (never matching e.g. 'star' inside 'start')."""
     techs: list[str] = []
-    if any(tok in low for tok in ("ilmn", "illumina", "srr8615617", "short_read", "short-read", "star", "wes")):
+    if _ILMN_TOKEN_RE.search(text) or re.search(r"(?:^|[\t\s:/_-])STAR(?:$|[\t\s:/_.-])", text) or "-ax sr" in text.lower():
         techs.append("ILMN")
-    if any(tok in low for tok in ("pacbio", "kinnex", "hifi", "pbmm2", "isoseq", "flnc", "masiso", "mas-iso")):
+    if _PACBIO_TOKEN_RE.search(text):
         techs.append("PacBio")
-    if any(tok in low for tok in ("ont", "nanopore", "promethion", "minion", "drna", "dorado", "clairs")):
+    if _ONT_TOKEN_RE.search(text):
         techs.append("ONT")
     return normalize_sequencing(techs)
 
@@ -223,13 +239,26 @@ def _parse_nfcore_versions_yaml(yml_path: Path) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class SanityWarning:
+    """Explicit provenance sanity check finding raised during cached-output sniffing."""
+
+    code: str  # MULTI_SAMPLE_MIXED, DUPLICATE_PIPELINE_OUTPUT, AMBIGUOUS_WRAPPER_PIPELINE, SEQUENCING_CONFLICT, EMPTY_OR_TRUNCATED_ARTIFACT, UNPAIRED_COMPANION_FILE, HEADER_VS_FILENAME_CONFLICT
+    severity: str  # warning, error
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class SniffedArtifact:
     """One cached pipeline output or genomics artifact identified on disk with version provenance."""
 
     path: str
     pipeline_id: str  # canonical tsarun catalog ID, "tsamerge", or "unknown"
     display_name: str
-    artifact_role: str  # tsa_output, somatic_vcf, vep_vcf, germline_vcf, sv_vcf, tumor_rna_bam, tumor_dna_bam, tsamerge_bundle
+    artifact_role: str  # tsa_output, somatic_vcf, vep_vcf, germline_vcf, sv_vcf, tumor_rna_bam, tumor_dna_bam, tsamerge_bundle, ms_results
     tsamerge_format: str = ""
     metadata_file: str = ""
     sample_id: str = ""
@@ -242,6 +271,7 @@ class SniffedArtifact:
     version_confidence: str = "unknown"  # exact, inferred_schema, inferred_filename, unknown
     engine_version: str = ""
     tool_versions: dict[str, str] = field(default_factory=dict)
+    candidate_pipelines: tuple[str, ...] = ()
     evidence: tuple[str, ...] = ()
     confidence: str = "medium"  # high, medium, low
 
@@ -300,13 +330,16 @@ class SniffReport:
     root: str
     artifacts: tuple[SniffedArtifact, ...]
     unrecognized_files: tuple[str, ...] = ()
+    sanity_warnings: tuple[SanityWarning, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "tsarun.sniff_report.v1",
             "root": self.root,
             "artifact_count": len(self.artifacts),
+            "sanity_warning_count": len(self.sanity_warnings),
             "artifacts": [a.to_dict() for a in self.artifacts],
+            "sanity_warnings": [w.to_dict() for w in self.sanity_warnings],
             "unrecognized_files": list(self.unrecognized_files),
         }
 
@@ -315,6 +348,7 @@ class SniffReport:
             f"# tsarun Cached Output Sniff Report — `{self.root}`",
             "",
             f"- **Identified Artifacts:** {len(self.artifacts)}",
+            f"- **Sanity Warnings:** {len(self.sanity_warnings)}",
             f"- **Unrecognized Files:** {len(self.unrecognized_files)}",
             "",
             "| Pipeline | Version | Ver. Conf | Engine | Role / Format | Sample | Seq | Path |",
@@ -327,6 +361,10 @@ class SniffReport:
                 f"| {a.engine_version or '-'} | {role_fmt} | {a.sample_id or '-'} "
                 f"| {'+'.join(a.sequencing) or '-'} | `{Path(a.path).name}` |"
             )
+        if self.sanity_warnings:
+            lines.extend(["", "## Provenance Sanity Warnings"])
+            for w in self.sanity_warnings:
+                lines.append(f"- **[{w.severity.upper()}] `{w.code}`** (`{Path(w.path).name}`): {w.message}")
         if self.artifacts:
             lines.extend(["", "## Forensic Evidence"])
             for a in self.artifacts:
@@ -336,7 +374,8 @@ class SniffReport:
                     if a.tool_versions
                     else ""
                 )
-                lines.append(f"- **`{a.pipeline_id}`** (`{Path(a.path).name}`): {ev}{tools}")
+                cands = f" | candidate_pipelines: {', '.join(a.candidate_pipelines)}" if a.candidate_pipelines else ""
+                lines.append(f"- **`{a.pipeline_id}`** (`{Path(a.path).name}`): {ev}{tools}{cands}")
         return "\n".join(lines) + "\n"
 
     def to_patient_case(
@@ -346,12 +385,30 @@ class SniffReport:
         cancer_type: str = "",
         hla_alleles: Sequence[str] = (),
         timepoint: str = "T0",
+        allow_mixed_samples: bool = False,
     ) -> PatientCase:
         """Build a reusable :class:`PatientCase` populated from all sniffed cached outputs."""
+        if not sample_id and not allow_mixed_samples:
+            # Guard against silently mixing multiple samples (e.g. COLO829 + HCC1395) into one PatientCase!
+            distinct_roots = sorted(
+                {
+                    re.split(r"[._-]", a.sample_id)[0].upper()
+                    for a in self.artifacts
+                    if a.sample_id
+                }
+            )
+            if len(distinct_roots) > 1:
+                raise ValueError(
+                    f"Multiple distinct samples detected under {self.root} ({', '.join(distinct_roots)}). "
+                    "Pass --sample-id <SAMPLE> to avoid mixing samples into a single PatientCase."
+                )
         filtered = [
             a
             for a in self.artifacts
-            if not sample_id or not a.sample_id or a.sample_id.lower() == sample_id.lower()
+            if not sample_id
+            or not a.sample_id
+            or a.sample_id.lower() == sample_id.lower()
+            or a.sample_id.lower().startswith((f"{sample_id.lower()}_", f"{sample_id.lower()}-", f"{sample_id.lower()}."))
         ]
         eff_sample = sample_id or next((a.sample_id for a in filtered if a.sample_id), "") or Path(self.root).name
 
@@ -490,12 +547,13 @@ def _sniff_bam_or_cram(path: Path) -> SniffedArtifact | None:
         elif "bwa" in low_pg or "star" in low_pg or "-ax sr" in low_pg:
             seq = ("ILMN",)
 
-    is_cwl = "/var/lib/cwl" in low_pg or "cwl" in low_pg
+    is_cwl = bool(_CWL_PG_RE.search(joined_pg))
     pipeline_id = "unknown"
     display_name = "Aligned BAM/CRAM"
     pipeline_version = ""
     ver_conf = "unknown"
     engine_ver = ""
+    cand_pipes: tuple[str, ...] = ()
 
     if is_cwl and ("pbmm2" in low_pg or "star" in low_pg):
         pipeline_id = "smaht-dac-rna" if is_rna else "smaht-dac"
@@ -507,30 +565,33 @@ def _sniff_bam_or_cram(path: Path) -> SniffedArtifact | None:
         elif "STAR" in tool_versions:
             pipeline_version = f"STAR {tool_versions['STAR']}"
             ver_conf = "exact"
-        evidence.append("@PG CL contains /var/lib/cwl (SMaHT DAC CWL workflow)")
+        evidence.append("@PG CL contains CWL runtime path (SMaHT DAC CWL workflow)")
     elif "parabricks" in low_pg:
         pipeline_id = "magnetar"
         display_name = "Magnetar"
-        evidence.append("@PG references Parabricks")
+        evidence.append("@PG references NVIDIA Parabricks")
     elif "pbmm2" in tool_versions:
-        pipeline_id = "smaht-dac-rna" if is_rna else "nf-core/pacsomatic"
-        display_name = get_pipeline(pipeline_id).display_name
+        # Standalone pbmm2 without CWL/nf-core logs could come from several PacBio workflows -> never guess!
         pipeline_version = f"pbmm2 {tool_versions['pbmm2']}"
         ver_conf = "exact"
+        display_name = "pbmm2 alignment"
+        cand_pipes = ("smaht-dac-rna", "nexus-lr") if is_rna else ("smaht-dac", "nf-core/pacsomatic", "hifi-somatic-wdl", "magnetar", "nexus-lr")
     elif "STAR" in tool_versions:
-        pipeline_id = "nf-core/rnaseq"
-        display_name = "STAR RNA alignment"
         pipeline_version = f"STAR {tool_versions['STAR']}"
         ver_conf = "exact"
+        display_name = "STAR RNA alignment"
+        cand_pipes = ("nf-core/rnaseq", "nf-core/rnafusion", "smaht-dac-rna", "lens", "nextneopi", "magnetar")
     elif "minimap2" in tool_versions:
         pipeline_version = f"minimap2 {tool_versions['minimap2']}"
         ver_conf = "exact"
         display_name = "minimap2 alignment"
+        cand_pipes = ("wf-transcriptomes", "nexus-lr", "lrsomatic") if ("PacBio" in seq or "ONT" in seq) else ()
     elif "bwa-mem2" in tool_versions or "bwa" in tool_versions:
         k = "bwa-mem2" if "bwa-mem2" in tool_versions else "bwa"
         pipeline_version = f"{k} {tool_versions[k]}"
         ver_conf = "exact"
         display_name = f"{k} alignment"
+        cand_pipes = ("nf-core/sarek", "magnetar", "immunonx", "nexus-sr", "nextneopi")
 
     for k, v in sorted(tool_versions.items())[:5]:
         evidence.append(f"@PG {k}={v}")
@@ -550,8 +611,9 @@ def _sniff_bam_or_cram(path: Path) -> SniffedArtifact | None:
         version_confidence=ver_conf,
         engine_version=engine_ver,
         tool_versions=tool_versions,
+        candidate_pipelines=cand_pipes,
         evidence=tuple(evidence),
-        confidence="high" if tool_versions else "low",
+        confidence="high" if (pipeline_id != "unknown" and tool_versions) else ("medium" if tool_versions else "low"),
     )
 
 
@@ -569,34 +631,39 @@ def _sniff_vcf(path: Path) -> SniffedArtifact:
     display_name = "VCF"
     pipeline_version = ""
     ver_conf = "unknown"
+    cand_pipes_list: list[str] = []
 
-    # Extract specific caller & tool versions from VCF headers
-    caller_patterns: tuple[tuple[str, str, str], ...] = (
-        (r"##VEP=\"?([^\"\n;]+)", "vep", ""),
-        (r"##source=DeepSomatic[_\s-]*v?([0-9A-Za-z._-]+)?", "deepsomatic", "nf-core/pacsomatic"),
-        (r"##source=Severus[_\s-]*v?([0-9A-Za-z._-]+)?", "severus", "nf-core/pacsomatic"),
-        (r"##source=Sniffles[2]?[_\s-]*v?([0-9A-Za-z._-]+)?", "sniffles", "smaht-dac"),
-        (r"##source=longcallD[_\s-]*v?([0-9A-Za-z._-]+)?", "longcallD", "smaht-dac"),
-        (r"##source=Manta[_\s-]*v?([0-9A-Za-z._-]+)?", "manta", "nf-core/sarek"),
-        (r"##source=strelka[2]?[_\s-]*v?([0-9A-Za-z._-]+)?", "strelka2", "nf-core/sarek"),
-        (r"##source=ClairS[_\s-]*v?([0-9A-Za-z._-]+)?", "clairs", "wf-somatic-variation"),
-        (r"##source=PURPLE[_\s-]*v?([0-9A-Za-z._-]+)?", "purple", "nf-core/oncoanalyser"),
-        (r"##GATKCommandLine=<ID=Mutect2,.*?Version=\"?([0-9A-Za-z._-]+)", "mutect2", "nf-core/sarek"),
-        (r"##SentieonCommandLine\.[A-Za-z0-9_]+=<.*?Version=\"?([0-9A-Za-z._-]+)", "sentieon", "smaht-dac"),
-        (r"##bcftools_[a-z]+Version=([0-9A-Za-z._+-]+)", "bcftools", ""),
+    # Uniquely identifying wrapper callers vs shared callers (recorded in candidate_pipelines without false attribution!)
+    # (pattern, tool_name, unique_pipeline_id_or_empty, candidate_pipelines)
+    caller_patterns: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+        (r"##VEP=\"?([^\"\n;]+)", "vep", "", ()),
+        (r"##source=PURPLE[_\s-]*v?([0-9A-Za-z._-]+)?", "purple", "nf-core/oncoanalyser", ("nf-core/oncoanalyser",)),
+        (r"##source=longcallD[_\s-]*v?([0-9A-Za-z._-]+)?", "longcallD", "smaht-dac", ("smaht-dac",)),
+        (r"##source=DeepSomatic[_\s-]*v?([0-9A-Za-z._-]+)?", "deepsomatic", "", ("magnetar", "nf-core/pacsomatic", "hifi-somatic-wdl", "nexus-lr")),
+        (r"##source=Severus[_\s-]*v?([0-9A-Za-z._-]+)?", "severus", "", ("magnetar", "nf-core/pacsomatic", "hifi-somatic-wdl", "smaht-dac", "nexus-lr")),
+        (r"##source=Sniffles[2]?[_\s-]*v?([0-9A-Za-z._-]+)?", "sniffles", "", ("smaht-dac", "lrsomatic", "nexus-lr")),
+        (r"##source=Manta[_\s-]*v?([0-9A-Za-z._-]+)?", "manta", "", ("nf-core/sarek", "smaht-dac", "magnetar", "nexus-sr")),
+        (r"##source=strelka[2]?[_\s-]*v?([0-9A-Za-z._-]+)?", "strelka2", "", ("nf-core/sarek", "smaht-dac", "immunonx", "nextneopi", "nexus-sr")),
+        (r"##source=ClairS[_\s-]*v?([0-9A-Za-z._-]+)?", "clairs", "", ("wf-somatic-variation", "nexus-lr", "lrsomatic")),
+        (r"##GATKCommandLine=<ID=Mutect2,.*?Version=\"?([0-9A-Za-z._-]+)", "mutect2", "", ("nf-core/sarek", "gatk4-mutect2-wdl", "immunonx", "nextneopi", "nexus-sr")),
+        (r"##SentieonCommandLine\.[A-Za-z0-9_]+=<.*?Version=\"?([0-9A-Za-z._-]+)", "sentieon", "", ("smaht-dac",)),
+        (r"##bcftools_[a-z]+Version=([0-9A-Za-z._+-]+)", "bcftools", "", ()),
     )
-    for pat, tool_name, cand_pid in caller_patterns:
+    for pat, tool_name, unique_pid, cands in caller_patterns:
         m = re.search(pat, joined, flags=re.IGNORECASE)
         if m:
             ver = (m.group(1) or "present").strip()
             tool_versions[tool_name] = ver
             evidence.append(f"VCF header {tool_name}={ver}")
-            if cand_pid and pipeline_id == "unknown":
-                pipeline_id = cand_pid
-                display_name = get_pipeline(cand_pid).display_name
-                if ver != "present":
-                    pipeline_version = f"{tool_name} {ver}"
-                    ver_conf = "exact"
+            for c in cands:
+                if c not in cand_pipes_list:
+                    cand_pipes_list.append(c)
+            if unique_pid and pipeline_id == "unknown":
+                pipeline_id = unique_pid
+                display_name = get_pipeline(unique_pid).display_name
+            if ver != "present" and not pipeline_version and tool_name not in {"vep", "bcftools"}:
+                pipeline_version = f"{tool_name} {ver}"
+                ver_conf = "exact"
 
     has_csq = "id=csq," in low
     if has_csq and "vep" not in tool_versions:
@@ -632,8 +699,9 @@ def _sniff_vcf(path: Path) -> SniffedArtifact:
         pipeline_version=pipeline_version,
         version_confidence=ver_conf,
         tool_versions=tool_versions,
+        candidate_pipelines=tuple(cand_pipes_list) if pipeline_id == "unknown" else (),
         evidence=tuple(evidence) or (f"VCF file {path.name}",),
-        confidence="high" if tool_versions else "low",
+        confidence="high" if (pipeline_id != "unknown" or dsrc) else ("medium" if tool_versions else "low"),
     )
 
 
@@ -1406,6 +1474,161 @@ def sniff_file(path: str | Path) -> SniffedArtifact | None:
     return None
 
 
+def _run_sniff_sanity_checks(
+    artifacts: Sequence[SniffedArtifact],
+    *,
+    root: str,
+    sample_id_filter: str = "",
+) -> tuple[SanityWarning, ...]:
+    """Run comprehensive provenance sanity checks across all sniffed cached outputs."""
+    warnings: list[SanityWarning] = []
+
+    # 1. Mixed samples check
+    if not sample_id_filter:
+        sample_roots = sorted(
+            {re.split(r"[._-]", a.sample_id)[0].upper() for a in artifacts if a.sample_id}
+        )
+        if len(sample_roots) > 1:
+            warnings.append(
+                SanityWarning(
+                    code="MULTI_SAMPLE_MIXED",
+                    severity="warning",
+                    path=root,
+                    message=(
+                        f"Multiple distinct samples detected ({', '.join(sample_roots)}); "
+                        "pass --sample-id before generating a PatientCase or merging."
+                    ),
+                )
+            )
+
+    # 2. Duplicate pipeline/format outputs for the same sample
+    by_slot: dict[tuple[str, str, str, str], list[SniffedArtifact]] = {}
+    for a in artifacts:
+        if a.artifact_role == "tsa_output" and a.pipeline_id != "unknown":
+            # ScanNeo2 legitimately emits up to 5 distinct track filenames (custom, altsplicing, etc.)
+            track_tok = Path(a.path).name if a.pipeline_id == "scanneo2" else ""
+            slot = (a.sample_id.lower(), a.pipeline_id, a.tsamerge_format, track_tok)
+            by_slot.setdefault(slot, []).append(a)
+    for (samp, pid, fmt, _trk), items in sorted(by_slot.items()):
+        if len(items) > 1:
+            vers = ", ".join(sorted({i.pipeline_version or "unknown" for i in items}))
+            warnings.append(
+                SanityWarning(
+                    code="DUPLICATE_PIPELINE_OUTPUT",
+                    severity="warning",
+                    path=items[0].path,
+                    message=(
+                        f"Found {len(items)} cached outputs for ({samp or 'sample'}, {pid}, {fmt}) "
+                        f"[versions: {vers}]: {', '.join(Path(i.path).name for i in items[:4])}"
+                    ),
+                )
+            )
+
+    # 3. Per-artifact checks: ambiguous wrapper, sequencing vs pipeline compatibility, empty/truncated, unpaired companions
+    for a in artifacts:
+        p = Path(a.path)
+        if a.pipeline_id == "unknown" and a.candidate_pipelines:
+            warnings.append(
+                SanityWarning(
+                    code="AMBIGUOUS_WRAPPER_PIPELINE",
+                    severity="warning",
+                    path=a.path,
+                    message=(
+                        f"Detected tool/caller version ({a.pipeline_version or ', '.join(a.tool_versions)}) "
+                        f"without workflow run logs; could originate from: {', '.join(a.candidate_pipelines)}"
+                    ),
+                )
+            )
+
+        # Sequencing vs pipeline catalog compatibility
+        if a.pipeline_id in PIPELINE_CATALOG and a.sequencing:
+            spec = PIPELINE_CATALOG[a.pipeline_id]
+            ok_seq, reason = spec.supports_sequencing_set(a.sequencing)
+            if not ok_seq:
+                warnings.append(
+                    SanityWarning(
+                        code="SEQUENCING_CONFLICT",
+                        severity="error",
+                        path=a.path,
+                        message=f"Sniffed sequencing {'+'.join(a.sequencing)} conflicts with {a.pipeline_id}: {reason}",
+                    )
+                )
+
+        # Filename vs content sequencing conflict on BAMs
+        if a.artifact_role in {"tumor_rna_bam", "tumor_dna_bam"} and a.sequencing:
+            name_seq = _infer_sequencing_from_text(p.name)
+            if name_seq and set(name_seq) != set(a.sequencing) and not set(name_seq).issubset(set(a.sequencing)):
+                warnings.append(
+                    SanityWarning(
+                        code="SEQUENCING_CONFLICT",
+                        severity="warning",
+                        path=a.path,
+                        message=f"Filename implies {'+'.join(name_seq)} while BAM @PG header indicates {'+'.join(a.sequencing)}",
+                    )
+                )
+
+        # File integrity: 0-byte, header-only TSV/CSV, or truncated BAM missing BGZF EOF
+        if p.is_file():
+            sz = p.stat().st_size
+            if sz == 0:
+                warnings.append(
+                    SanityWarning(
+                        code="EMPTY_OR_TRUNCATED_ARTIFACT",
+                        severity="error",
+                        path=a.path,
+                        message="File is 0 bytes",
+                    )
+                )
+            elif p.suffix.lower() == ".bam" and sz >= 28:
+                try:
+                    with p.open("rb") as fh:
+                        fh.seek(-28, 2)
+                        if fh.read(28) != _BGZF_EOF_BLOCK:
+                            warnings.append(
+                                SanityWarning(
+                                    code="EMPTY_OR_TRUNCATED_ARTIFACT",
+                                    severity="error",
+                                    path=a.path,
+                                    message="BAM missing standard 28-byte BGZF EOF block (possibly truncated)",
+                                )
+                            )
+                except OSError:
+                    pass
+            elif a.artifact_role == "tsa_output" and p.suffix.lower() in {".tsv", ".csv", ".txt", ".gz"}:
+                head = [ln for ln in _read_head_lines(p, max_lines=15) if ln.strip() and not ln.strip().startswith("#")]
+                if len(head) <= 1:
+                    warnings.append(
+                        SanityWarning(
+                            code="EMPTY_OR_TRUNCATED_ARTIFACT",
+                            severity="warning",
+                            path=a.path,
+                            message="Tabular TSA output contains header only (0 data rows)",
+                        )
+                    )
+
+        # Unpaired companion check
+        if a.pipeline_id == "pvactools" and a.tsamerge_format == "pvacseq" and not a.metadata_file:
+            warnings.append(
+                SanityWarning(
+                    code="UNPAIRED_COMPANION_FILE",
+                    severity="warning",
+                    path=a.path,
+                    message="pVACseq output has no paired .full_proteins.fasta / .all_epitopes.tsv companion",
+                )
+            )
+        if a.pipeline_id == "nf-core/epitopeprediction" and not a.metadata_file:
+            warnings.append(
+                SanityWarning(
+                    code="UNPAIRED_COMPANION_FILE",
+                    severity="warning",
+                    path=a.path,
+                    message="nf-core/epitopeprediction TSV has no paired epytope/<sample>.fasta protein file",
+                )
+            )
+
+    return tuple(warnings)
+
+
 def sniff_cached_outputs(
     path: str | Path,
     *,
@@ -1434,7 +1657,13 @@ def sniff_cached_outputs(
             artifacts.append(hit)
         else:
             unrecognized.append(str(root))
-        return SniffReport(root=str(root), artifacts=tuple(artifacts), unrecognized_files=tuple(unrecognized))
+        warns = _run_sniff_sanity_checks(artifacts, root=str(root), sample_id_filter=sample_id)
+        return SniffReport(
+            root=str(root),
+            artifacts=tuple(artifacts),
+            unrecognized_files=tuple(unrecognized),
+            sanity_warnings=warns,
+        )
 
     if not root.is_dir():
         raise FileNotFoundError(f"Path not found: {root}")
@@ -1486,8 +1715,10 @@ def sniff_cached_outputs(
             or a.sample_id.lower().startswith((f"{want}_", f"{want}-", f"{want}."))
         ]
 
+    warns = _run_sniff_sanity_checks(artifacts, root=str(root), sample_id_filter=sample_id)
     return SniffReport(
         root=str(root),
         artifacts=tuple(artifacts),
         unrecognized_files=tuple(unrecognized),
+        sanity_warnings=warns,
     )
