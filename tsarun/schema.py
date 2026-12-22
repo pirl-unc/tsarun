@@ -312,6 +312,7 @@ class MaterializedArtifacts:
     """Pre-materialized Stage-1/Stage-2 artifacts that can bypass or feed downstream stages."""
 
     genomics_pipeline: str = ""
+    pipeline_version: str = ""
     data_source: str = ""  # e.g. SMaHT_DAC_truthset, SEQC2, Tempus
     source_kind: str = ""  # raw_reads, aligned_reads, truthset, vendor_calls, pipeline_output
     sequencing: tuple[str, ...] = ()
@@ -379,6 +380,7 @@ class MaterializedArtifacts:
         meta = data.get("metadata")
         return cls(
             genomics_pipeline=str(data.get("genomics_pipeline") or data.get("genomics") or ""),
+            pipeline_version=str(data.get("pipeline_version") or ""),
             data_source=str(data.get("data_source") or data.get("source") or ""),
             source_kind=str(data.get("source_kind") or ""),
             sequencing=normalize_sequencing(data.get("sequencing")),
@@ -407,6 +409,8 @@ class MaterializedArtifacts:
         out: dict[str, Any] = {}
         if self.genomics_pipeline:
             out["genomics_pipeline"] = self.genomics_pipeline
+        if self.pipeline_version:
+            out["pipeline_version"] = self.pipeline_version
         if self.data_source:
             out["data_source"] = self.data_source
         if self.source_kind:
@@ -437,6 +441,7 @@ class PrecomputedTSARun:
     genomics: str = ""
     orf_method: str = ""
     epitope_method: str = ""
+    pipeline_version: str = ""
     metadata_file: str = ""
     cancer_type: str = ""
     expression_source: str = ""
@@ -471,6 +476,7 @@ class PrecomputedTSARun:
             genomics=str(data.get("genomics") or ""),
             orf_method=str(data.get("orf_method") or ""),
             epitope_method=str(data.get("epitope_method") or ""),
+            pipeline_version=str(data.get("pipeline_version") or ""),
             metadata_file=str(data.get("metadata_file") or ""),
             cancer_type=str(data.get("cancer_type") or ""),
             expression_source=str(data.get("expression_source") or ""),
@@ -494,6 +500,8 @@ class PrecomputedTSARun:
         }
         if self.source_kind:
             out["source_kind"] = self.source_kind
+        if self.pipeline_version:
+            out["pipeline_version"] = self.pipeline_version
         if self.metadata_file:
             out["metadata_file"] = self.metadata_file
         if self.cancer_type:
@@ -796,6 +804,84 @@ class PatientCase:
     @classmethod
     def from_file(cls, path: str | Path) -> PatientCase:
         return cls.from_dict(load_yaml_or_json(path))
+
+    @classmethod
+    def from_cached_dir(
+        cls,
+        path: str | Path,
+        *,
+        sample_id: str = "",
+        cancer_type: str = "",
+        hla_alleles: Sequence[str] = (),
+        timepoint: str = "T0",
+        max_depth: int = 5,
+    ) -> PatientCase:
+        """Auto-discover cached pipeline outputs & sniff versions into a reusable :class:`PatientCase`."""
+        from .sniff import sniff_cached_outputs
+
+        rep = sniff_cached_outputs(path, max_depth=max_depth, sample_id=sample_id)
+        return rep.to_patient_case(
+            sample_id=sample_id,
+            cancer_type=cancer_type,
+            hla_alleles=hla_alleles,
+            timepoint=timepoint,
+        )
+
+    def with_cached_outputs(
+        self,
+        cache_dir: str | Path,
+        *,
+        timepoint: str = "T0",
+        max_depth: int = 5,
+    ) -> PatientCase:
+        """Return a new :class:`PatientCase` enriched with any non-duplicate cached outputs discovered under ``cache_dir``."""
+        from .sniff import sniff_cached_outputs
+
+        rep = sniff_cached_outputs(cache_dir, max_depth=max_depth, sample_id=self.sample_id)
+        existing_files = {str(Path(p.file).resolve()) for p in self.precomputed_tsa}
+        existing_rids = {p.run_id for p in self.precomputed_tsa}
+        added: list[PrecomputedTSARun] = []
+        for a in rep.artifacts:
+            if a.artifact_role != "tsa_output" or not a.tsamerge_format:
+                continue
+            if str(Path(a.path).resolve()) in existing_files:
+                continue
+            pre = a.to_precomputed_tsa(timepoints=(timepoint,))
+            if pre is None:
+                continue
+            rid = pre.run_id
+            if rid in existing_rids:
+                idx = 2
+                while f"{rid}_{idx}" in existing_rids:
+                    idx += 1
+                pre = a.to_precomputed_tsa(run_id=f"{rid}_{idx}", timepoints=(timepoint,))
+                assert pre is not None
+            existing_rids.add(pre.run_id)
+            existing_files.add(str(Path(a.path).resolve()))
+            added.append(pre)
+        if not added:
+            return self
+        return PatientCase(
+            sample_id=self.sample_id,
+            cancer_type=self.cancer_type,
+            genome=self.genome,
+            genome_fasta=self.genome_fasta,
+            annotation_gtf=self.annotation_gtf,
+            cram_reference=self.cram_reference,
+            ensembl_release=self.ensembl_release,
+            ensembl_releases=self.ensembl_releases,
+            hla_alleles=self.hla_alleles,
+            germline_vcf=self.germline_vcf,
+            germline_sv_vcf=self.germline_sv_vcf,
+            germline_cache_fasta=self.germline_cache_fasta,
+            netmhcpan_bin=self.netmhcpan_bin,
+            score_cache=self.score_cache,
+            normal_datasets=self.normal_datasets,
+            timepoints=self.timepoints,
+            joint_artifacts=self.joint_artifacts,
+            precomputed_tsa=(*self.precomputed_tsa, *added),
+            metadata={**self.metadata, "reused_cache_dir": str(Path(cache_dir).resolve())},
+        )
 
     @classmethod
     def from_pirl_benchmarks_sample(

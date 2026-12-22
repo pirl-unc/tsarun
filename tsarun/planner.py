@@ -1265,6 +1265,8 @@ class _PlanBuilder:
         meta = {**pre.metadata, "origin": "precomputed_tsa"}
         if pre.source_kind:
             meta["source_kind"] = pre.source_kind
+        if pre.pipeline_version:
+            meta["pipeline_version"] = pre.pipeline_version
         self._register_run(
             PlannedTSARun(
                 run_id=pre.run_id,

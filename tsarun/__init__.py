@@ -82,6 +82,12 @@ from .schema import (
     normalize_sequencing,
     normalize_timepoints,
 )
+from .sniff import (
+    SniffedArtifact,
+    SniffReport,
+    sniff_cached_outputs,
+    sniff_file,
+)
 
 __all__ = [
     "__version__",
@@ -110,6 +116,8 @@ __all__ = [
     "ScheduledStep",
     "SequencingDataset",
     "SkippedPlanItem",
+    "SniffReport",
+    "SniffedArtifact",
     "StepReceipt",
     "TSAMERGE_MANIFEST_FIELDS",
     "TimepointData",
@@ -149,6 +157,8 @@ __all__ = [
     "run_doctor",
     "run_preflight",
     "serve_dashboard",
+    "sniff_cached_outputs",
+    "sniff_file",
     "write_run_report",
     "write_script_bundle",
 ]

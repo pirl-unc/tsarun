@@ -68,6 +68,10 @@ tsarun plan \
   --native-tsa lens --native-tsa nextneopi \
   -o ./out_inline
 
+# Sniff cached/pre-existing pipeline outputs & infer generating pipeline + version:
+tsarun sniff /path/to/cached_pipelines --sample-id COLO829 --write-case case_discovered.yaml
+tsarun plan --case case.yaml --experiment exp.yaml --reuse-cache /path/to/cached_pipelines -o ./out
+
 # Execute locally with wave concurrency, live monitoring, and forensic QC report:
 tsarun doctor
 tsarun preflight --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml

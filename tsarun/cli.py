@@ -8,6 +8,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
+
 from . import __version__
 from .catalog import PipelineSpec, get_pipeline, list_pipelines
 from .monitor import serve_dashboard
@@ -16,6 +18,7 @@ from .preflight import run_doctor, run_preflight
 from .runners import execute_local, execute_runplz, write_script_bundle
 from .schedule import COMPUTE_TARGETS, build_compute_schedule
 from .schema import ExperimentSpec, PatientCase, normalize_sequencing, normalize_timepoints
+from .sniff import sniff_cached_outputs
 
 
 def _format_catalog_table(specs: Sequence[PipelineSpec]) -> str:
@@ -145,8 +148,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_preflight(args: argparse.Namespace) -> int:
+def _load_case_from_args(args: argparse.Namespace) -> PatientCase:
     case = PatientCase.from_file(args.case)
+    for cache_dir in getattr(args, "reuse_cache", None) or ():
+        case = case.with_cached_outputs(cache_dir)
+    return case
+
+
+def _cmd_preflight(args: argparse.Namespace) -> int:
+    case = _load_case_from_args(args)
     experiment = _experiment_from_args(args)
     plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir))
     pf = run_preflight(plan, case, backend=args.backend)
@@ -162,7 +172,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
-    case = PatientCase.from_file(args.case)
+    case = _load_case_from_args(args)
     experiment = _experiment_from_args(args)
     plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir))
     target = args.target or experiment.compute_target
@@ -177,7 +187,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
-    case = PatientCase.from_file(args.case)
+    case = _load_case_from_args(args)
     experiment = _experiment_from_args(args)
     out_dir = Path(args.output_dir)
     plan = plan_experiment(case, experiment, out_dir=out_dir)
@@ -278,9 +288,59 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sniff(args: argparse.Namespace) -> int:
+    rep = sniff_cached_outputs(args.path, max_depth=args.max_depth, sample_id=args.sample_id or "")
+    if args.write_case:
+        case = rep.to_patient_case(
+            sample_id=args.sample_id or "",
+            cancer_type=args.cancer_type or "",
+            timepoint=args.timepoint or "T0",
+        )
+        out_p = Path(args.write_case)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix.lower() == ".json":
+            out_p.write_text(json.dumps(case.to_dict(), indent=2) + "\n", encoding="utf-8")
+        else:
+            out_p.write_text(yaml.safe_dump(case.to_dict(), sort_keys=False), encoding="utf-8")
+
+    if args.format == "json" or args.json:
+        print(json.dumps(rep.to_dict(), indent=2))
+    elif args.format == "markdown":
+        print(rep.to_markdown())
+    else:
+        headers = ("Pipeline", "Version", "Conf", "Engine", "Role/Format", "Sample", "Path")
+        rows = [
+            (
+                a.pipeline_id,
+                a.pipeline_version or "-",
+                a.version_confidence,
+                a.engine_version or "-",
+                f"{a.artifact_role}:{a.tsamerge_format}" if a.tsamerge_format else a.artifact_role,
+                a.sample_id or "-",
+                Path(a.path).name,
+            )
+            for a in rep.artifacts
+        ]
+        widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)] if rows else [len(h) for h in headers]
+        sep = "  "
+        print(sep.join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+        print(sep.join("-" * widths[i] for i in range(len(headers))))
+        for row in rows:
+            print(sep.join(row[i].ljust(widths[i]) for i in range(len(headers))))
+        print(f"\nIdentified: {len(rep.artifacts)} artifact(s) | Unrecognized: {len(rep.unrecognized_files)}")
+        if args.write_case:
+            print(f"Wrote discovered PatientCase manifest -> {args.write_case}")
+    return 0
+
+
 def _add_plan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--case", required=True, help="Patient/case manifest YAML or JSON")
     p.add_argument("--experiment", help="Experiment YAML/JSON (optional if passing inline flags)")
+    p.add_argument(
+        "--reuse-cache",
+        action="append",
+        help="Directory of cached pipeline outputs to sniff and attach as precomputed_tsa (repeatable)",
+    )
     p.add_argument("-o", "--output-dir", default="./tsarun_out", help="Output bundle directory")
     p.add_argument("--name", default="", help="Experiment name when using inline flags")
     p.add_argument("--timepoints", action="append", help="Timepoint group (repeatable, e.g. T0, T1, T0+T1)")
@@ -359,6 +419,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("out_dir")
     p_rep.add_argument("--json", action="store_true")
 
+    p_sniff = sub.add_parser(
+        "sniff",
+        help="Discover cached/generated pipeline outputs and sniff which pipeline & version produced them",
+    )
+    p_sniff.add_argument("path", help="File or directory tree containing cached pipeline outputs")
+    p_sniff.add_argument("--sample-id", default="", help="Optional sample filter (e.g. COLO829)")
+    p_sniff.add_argument("--cancer-type", default="", help="Cancer type to stamp if using --write-case")
+    p_sniff.add_argument("--timepoint", default="T0", help="Default timepoint for discovered outputs (default: T0)")
+    p_sniff.add_argument("--max-depth", type=int, default=5, help="Max directory recursion depth (default: 5)")
+    p_sniff.add_argument("--write-case", default="", help="Optional YAML/JSON path to write a reusable PatientCase manifest")
+    p_sniff.add_argument("--format", choices=("table", "markdown", "json"), default="table")
+    p_sniff.add_argument("--json", action="store_true", help="Alias for --format json")
+
     return parser
 
 
@@ -383,6 +456,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_monitor(args)
     if args.command == "report":
         return _cmd_report(args)
+    if args.command == "sniff":
+        return _cmd_sniff(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

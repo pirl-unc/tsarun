@@ -1,0 +1,206 @@
+"""Tests for cached-output discovery, pipeline/version sniffing, and --reuse-cache integration."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+from tsarun.cli import main
+from tsarun.planner import plan_experiment
+from tsarun.schema import ExperimentSpec, PatientCase
+from tsarun.sniff import sniff_cached_outputs, sniff_file
+
+
+def test_sniff_directory_and_file_level_versions_and_schemas(tmp_path: Path) -> None:
+    root = tmp_path / "cached_pipelines"
+    root.mkdir()
+
+    # 1. nf-core/epitopeprediction directory with exact software_mqc_versions.yml
+    nf_ep = root / "nfcore_epitopeprediction"
+    (nf_ep / "pipeline_info").mkdir(parents=True)
+    (nf_ep / "epytope").mkdir(parents=True)
+    (nf_ep / "pipeline_info" / "nf_core_epitopeprediction_software_mqc_versions.yml").write_text(
+        "EPYTOPE_VARIANT_PREDICTION:\n  epytope: 3.3.1\nWorkflow:\n  nf-core/epitopeprediction: v3.1.1-g48f2eaa\n  Nextflow: 25.10.4\n",
+        encoding="utf-8",
+    )
+    (nf_ep / "COLO829_nfcore_epitopeprediction.tsv").write_text("sequence\tallele\nGLATEKSRW\tA*01:01\n", encoding="utf-8")
+    (nf_ep / "epytope" / "COLO829.fasta").write_text(">p1\nGLATEKSRWSG\n", encoding="utf-8")
+
+    # 2. nextNEOpi directory with Documentation/pipeline_report.txt + logs/.nextflow.log
+    nnp = root / "nextneopi" / "COLO829"
+    (nnp / "Documentation").mkdir(parents=True)
+    (nnp / "logs").mkdir(parents=True)
+    (nnp / "Documentation" / "pipeline_report.txt").write_text(
+        " - Pipeline Name: icbi/nextNEOpi\n - Pipeline Version: 1.0\n",
+        encoding="utf-8",
+    )
+    (nnp / "logs" / ".nextflow.log").write_text(
+        "Dec-09 INFO nextflow.cli.CmdRun - N E X T F L O W  ~  version 22.10.8\n"
+        "Dec-09 INFO nextflow.cli.CmdRun - Launching `/work/nextNEOpi.nf` [run] DSL1 - revision: 3121f618db\n",
+        encoding="utf-8",
+    )
+
+    # 3. ScanNeo2 directory with .snakemake/log
+    scn = root / "scanneo2" / "COLO829_full_rna"
+    (scn / "prioritization" / "custom").mkdir(parents=True)
+    (scn / ".snakemake" / "log").mkdir(parents=True)
+    (scn / ".snakemake" / "log" / "run.snakemake.log").write_text("Running snakemake v8.14.0\n", encoding="utf-8")
+    (scn / "prioritization" / "custom" / "custom_mhc-I_neoepitopes.txt").write_text(
+        "mt_epitope_seq\tvar_type\tsource\nGLATEKSRW\tSNV\tcustom\n",
+        encoding="utf-8",
+    )
+
+    # 4. Vaxrank directory with run_summary.txt + manifest.json + peptides CSV
+    vax = root / "vaxrank" / "COLO829"
+    (vax / "peptide").mkdir(parents=True)
+    (vax / "peptide" / "manifest.json").write_text("[]\n", encoding="utf-8")
+    (vax / "run_summary.txt").write_text(
+        "Vaxrank run summary\npatient=COLO829, reference=GRCh38, annotation=ensembl:115\n",
+        encoding="utf-8",
+    )
+    (vax / "COLO829_vaxrank_peptides.csv").write_text("gene,peptide,mutant_protein_sequence\nBRAF,GLATEKSRW,GLATEKSRWSG\n", encoding="utf-8")
+
+    # 5. Standalone LENS >=1.9, Exacto, pVACseq >=4.0 (auto-paired FASTA), Isovar v1 vs v2, Topiary v6 gzipped predictions
+    (root / "COLO829.lens.base_report.tsv").write_text(
+        "candidate_id\tpeptide\tpep_context\tantigen_source\terv_orf_id\nC1\tGLATEKSRW\tGLATEKSRWSG\tSNV\tNA\n",
+        encoding="utf-8",
+    )
+    (root / "COLO829_antigen_prediction_proteoform_list.tsv").write_text(
+        "proteoform_id\tamino_acid_sequence\tis_mutant_proteoform\thas_somatic_dna_variant\tmutant_amino_acid_segments\n"
+        "1\tGLATEKSRWSG\ttrue\ttrue\t5:5\n",
+        encoding="utf-8",
+    )
+    (root / "COLO829.full_proteins.fasta").write_text(">MT.1\nGLATEKSRWSG\n", encoding="utf-8")
+    (root / "COLO829.MHC_I.all_epitopes.tsv").write_text(
+        "Chromosome\tHGVSp\tHLA Allele\tPeptide Length\tMT Epitope Seq\tMANE Select\tTranscript CDS Flags\n"
+        "chr7\tp.V600E\tHLA-A*01:01\t9\tGLATEKSRW\tTrue\tNone\n",
+        encoding="utf-8",
+    )
+    (root / "COLO829_isovar_v1107.csv").write_text(
+        "variant,overlapping_gene_names,num_total_reads,num_alt_reads\nchr7:140753336,BRAF,20,10\n",
+        encoding="utf-8",
+    )
+    (root / "COLO829_isovar_v2.csv").write_text(
+        "variant,amino_acids,mutation_start_idx,num_supporting_reads\nchr7:140753336,GLATEKSRWSG,5,10\n",
+        encoding="utf-8",
+    )
+    with gzip.open(root / "COLO829_topiary_predictions.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "sample_name,peptide,fragment_id,prediction_method_name,predictor_version,allele,percentile_rank,measurement_context,software_version,weights_sha256\n"
+            "COLO829,GLATEKSRW,f1,mhcflurry,2.5.45+release-2.3.0,HLA-A*01:01,0.4,{},2.5.45,abc\n"
+        )
+
+    # 6. SMaHT truthset VCF vs DeepSomatic VCF
+    (root / "COLO829_somatic_pass.vep.vcf").write_text(
+        '##fileformat=VCFv4.2\n##FILTER=<ID=PASS,Description="SMaHT COLO829 PASS">\n'
+        '##INFO=<ID=CSQ,Number=.,Type=String,Description="Format: Allele">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n',
+        encoding="utf-8",
+    )
+    (root / "COLO829_deepsomatic.vcf").write_text(
+        "##fileformat=VCFv4.2\n##source=DeepSomatic_1.8.0\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        encoding="utf-8",
+    )
+
+    rep = sniff_cached_outputs(root, sample_id="COLO829")
+    by_pid: dict[str, list[object]] = {}
+    for a in rep.artifacts:
+        by_pid.setdefault(a.pipeline_id, []).append(a)
+
+    # Verify exact versions & schema inferences
+    nf_hit = next(a for a in rep.artifacts if a.pipeline_id == "nf-core/epitopeprediction")
+    assert nf_hit.pipeline_version == "v3.1.1-g48f2eaa"
+    assert nf_hit.version_confidence == "exact"
+    assert nf_hit.engine_version == "Nextflow 25.10.4"
+    assert nf_hit.tool_versions["epytope"] == "3.3.1"
+    assert nf_hit.metadata_file.endswith("COLO829.fasta")
+
+    nnp_hit = next(a for a in rep.artifacts if a.pipeline_id == "nextneopi")
+    assert nnp_hit.pipeline_version == "1.0 (rev 3121f618db)"
+    assert nnp_hit.version_confidence == "exact"
+    assert nnp_hit.engine_version == "Nextflow 22.10.8"
+
+    scn_hit = next(a for a in rep.artifacts if a.pipeline_id == "scanneo2")
+    assert scn_hit.engine_version == "Snakemake 8.14.0"
+
+    vax_hit = next(a for a in rep.artifacts if a.pipeline_id == "vaxrank")
+    assert vax_hit.path.endswith("COLO829_vaxrank_peptides.csv")
+    assert vax_hit.pipeline_version.startswith(">=3.0")
+    assert vax_hit.tool_versions["ensembl"] == "115"
+
+    lens_hit = next(a for a in rep.artifacts if a.pipeline_id == "lens")
+    assert ">=1.9" in lens_hit.pipeline_version
+    assert lens_hit.version_confidence == "inferred_schema"
+
+    pvac_hit = next(a for a in rep.artifacts if a.pipeline_id == "pvactools")
+    assert ">=4.0" in pvac_hit.pipeline_version
+    assert pvac_hit.path.endswith("COLO829.full_proteins.fasta")
+    assert pvac_hit.metadata_file.endswith("COLO829.MHC_I.all_epitopes.tsv")
+
+    iso_hits = [a for a in rep.artifacts if a.pipeline_id == "isovar"]
+    assert {a.pipeline_version for a in iso_hits} == {"1.10.7", ">=2.0 (v2 protein-sequences schema)"}
+
+    top_hit = next(a for a in rep.artifacts if a.pipeline_id == "topiary")
+    assert top_hit.pipeline_version == ">=6.0 (v6 prediction schema)"
+    assert top_hit.tool_versions["mhcflurry"] == "2.5.45+release-2.3.0"
+
+    truth_vcf = next(a for a in rep.artifacts if a.path.endswith("COLO829_somatic_pass.vep.vcf"))
+    assert truth_vcf.data_source == "SMaHT_DAC_truthset"
+    assert truth_vcf.artifact_role == "vep_vcf"
+
+    ds_vcf = next(a for a in rep.artifacts if a.path.endswith("COLO829_deepsomatic.vcf"))
+    assert ds_vcf.pipeline_id == "nf-core/pacsomatic"
+    assert ds_vcf.pipeline_version == "deepsomatic 1.8.0"
+    assert ds_vcf.version_confidence == "exact"
+
+    # Verify PatientCase.from_cached_dir + planner propagation of pipeline_version into tsamerge runs.json!
+    case = PatientCase.from_cached_dir(root, sample_id="COLO829", cancer_type="SKCM")
+    assert len(case.precomputed_tsa) >= 9
+    plan = plan_experiment(case, ExperimentSpec(name="cached_only", include_precomputed_tsa=True), out_dir=tmp_path / "out")
+    manifest = plan.to_tsamerge_manifest()
+    by_fmt = {r["format"]: r for r in manifest["runs"]}
+    assert by_fmt["nfcore_epitopeprediction"]["metadata"]["pipeline_version"] == "v3.1.1-g48f2eaa"
+    assert by_fmt["nextneopi"]["metadata"]["pipeline_version"] == "1.0 (rev 3121f618db)"
+
+    # Verify CLI `tsarun sniff --write-case` and `tsarun plan --reuse-cache`
+    written_case = tmp_path / "discovered_case.yaml"
+    assert main(["sniff", str(root), "--sample-id", "COLO829", "--write-case", str(written_case), "--format", "markdown"]) == 0
+    assert written_case.is_file()
+
+    base_case_path = tmp_path / "base_case.yaml"
+    base_case_path.write_text("sample_id: COLO829\ncancer_type: SKCM\n", encoding="utf-8")
+    plan_out = tmp_path / "reuse_out"
+    assert main(["plan", "--case", str(base_case_path), "--reuse-cache", str(root), "-o", str(plan_out)]) == 0
+    reused_manifest = json.loads((plan_out / "COLO829_tsamerge_runs.json").read_text(encoding="utf-8"))
+    assert len(reused_manifest["runs"]) >= 9
+
+
+def test_sniff_topiary_exact_header_and_tsamerge_bundle(tmp_path: Path) -> None:
+    frag = tmp_path / "S1_topiary_fragments.tsv"
+    frag.write_text(
+        "#format=topiary_protein_fragment\n"
+        "#topiary_version=6.28.2\n"
+        "#orf_method=varcode+oncoref\n"
+        "#data_source=SMaHT_DAC_truthset\n"
+        "fragment_id\tsource_type\tsequence\tannotations\n"
+        "f1\tvariant:varcode+oncoref\tGLATEKSRWSG\t{}\n",
+        encoding="utf-8",
+    )
+    hit = sniff_file(frag)
+    assert hit is not None
+    assert hit.pipeline_id == "topiary"
+    assert hit.pipeline_version == "6.28.2"
+    assert hit.version_confidence == "exact"
+    assert hit.orf_method == "varcode+oncoref"
+    assert hit.data_source == "SMaHT_DAC_truthset"
+
+    bundle = tmp_path / "tsamerge_out"
+    bundle.mkdir()
+    (bundle / "S1_runs.json").write_text('{"runs": []}\n', encoding="utf-8")
+    (bundle / "S1_clean_peptides.tsv").write_text("peptide\nGLATEKSRW\n", encoding="utf-8")
+    (bundle / "README.md").write_text("Generated by tsamerge v0.6.14\n", encoding="utf-8")
+    b_rep = sniff_cached_outputs(bundle)
+    assert len(b_rep.artifacts) == 1
+    assert b_rep.artifacts[0].pipeline_id == "tsamerge"
+    assert b_rep.artifacts[0].pipeline_version == "0.6.14"
+    assert b_rep.artifacts[0].version_confidence == "exact"
