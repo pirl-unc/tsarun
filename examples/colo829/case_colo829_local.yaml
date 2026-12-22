@@ -1,0 +1,196 @@
+# Real COLO829 multi-modality benchmark manifest (Illumina short-read + PacBio Kinnex long-read)
+# structured as a reproducible superset of multi_pipeline_benchmark_20261203.
+# Cleanly separates `data_source` (curated truthsets / consortium datasets: SMaHT_DAC_truthset,
+# CCLE_SRR8615617, SMaHT_UW_Kinnex, ENA_PRJNA1134786) from executable Stage-1 `genomics`
+# pipelines (SMaHT-DAC CWL, immunoNX, nextNEOpi).
+sample_id: COLO829
+cancer_type: SKCM
+genome: GRCh38
+ensembl_release: 115
+ensembl_releases: [87, 107, 110, 115]
+hla_alleles:
+  - HLA-A*01:01
+  - HLA-B*08:01
+  - HLA-B*40:02
+  - HLA-C*03:04
+  - HLA-C*07:06
+
+germline_vcf: /Users/iskander/data/colo829/germline/colo829bl_germline.coding.vcf.gz
+germline_cache_fasta: /Users/iskander/data/colo829/germline/colo829bl_germline_self_proteome.fasta
+netmhcpan_bin: /Users/iskander/code/netmhc-bundle/bin/netMHCpan-4.2
+score_cache: /tmp/tsarun_colo829_mhctools_cache.sqlite
+ms_results: /Users/iskander/Downloads/Copy of 2026-12-15_UNC_Biognosys_newFASTA_Results.xlsx
+ms_sheet: Peptide Intensities
+
+timepoints:
+  T0:
+    sample_name: COLO829
+    datasets:
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        data_source: CCLE_SRR8615617
+        source_kind: aligned_reads
+        bam: /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/SRR8615617.all_sites.grch38.bam
+        bai: /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/SRR8615617.all_sites.grch38.bam.bai
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: Kinnex
+        data_source: SMaHT_UW_Kinnex
+        source_kind: aligned_reads
+        bam: /Users/iskander/data/colo829/multimodal_rna/smaht_kinnex/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI3XS3VN8-pbmm2_1.13.0_GRCh38.aligned.sorted.bam
+        bai: /Users/iskander/data/colo829/multimodal_rna/smaht_kinnex/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI3XS3VN8-pbmm2_1.13.0_GRCh38.aligned.sorted.bam.bai
+    artifacts:
+      - data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+        source_kind: truthset
+        genomics_pipeline: ""
+        sequencing: [ILMN]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/COLO829_somatic_pass.vep.vcf
+        vep_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/COLO829_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/colo829/germline/colo829bl_germline.coding.vcf.gz
+        sv_vcfs:
+          - /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/colo829-sv-grch38.vcf
+          - /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/colo829-sv-2022-hg38lifted.vcf
+        tumor_rna_bam: /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/SRR8615617.all_sites.grch38.bam
+      - data_source: SMaHT_DAC_truthset+SMaHT_UW_Kinnex
+        source_kind: truthset
+        genomics_pipeline: SMaHT-DAC
+        sequencing: [PacBio]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/COLO829_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/colo829/germline/colo829bl_germline.coding.vcf.gz
+        sv_vcfs:
+          - /Users/iskander/code/isovar/.proteome-542/tests/data/colo829_whole_run/colo829-sv-grch38.vcf
+        tumor_rna_bam: /Users/iskander/data/colo829/multimodal_rna/smaht_kinnex/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI3XS3VN8-pbmm2_1.13.0_GRCh38.aligned.sorted.bam
+      - data_source: SMaHT_DAC_truthset
+        source_kind: truthset
+        genomics_pipeline: ""
+        sequencing: [ILMN, PacBio]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/COLO829_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/colo829/germline/colo829bl_germline.coding.vcf.gz
+        # tumor_rna_bam intentionally omitted here so tsarun automatically inserts `samtools merge`
+        # across the ILMN (CCLE_SRR8615617) + PacBio (SMaHT_UW_Kinnex) tumor_rna datasets above!
+      - data_source: ENA_PRJNA1134786+CCLE_SRR8615617
+        source_kind: pipeline_output
+        genomics_pipeline: immunoNX
+        sequencing: [ILMN]
+        lens_report: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/lens/COLO829.lens.base_report.tsv
+
+# Pre-materialized COLO829 external TSA pipeline outputs harmonized alongside fresh tracks in tsamerge
+precomputed_tsa:
+  - run_id: exacto_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    source_kind: truthset
+    genomics: ""
+    orf_method: Exacto
+    epitope_method: tsamerge
+    format: exacto_tsv
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/exacto/COLO829_antigen_prediction_proteoform_list.tsv
+
+  - run_id: lens_native_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: ENA_PRJNA1134786+CCLE_SRR8615617
+    source_kind: raw_reads
+    genomics: immunoNX
+    orf_method: LENS
+    epitope_method: LENS
+    format: lens_report
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/lens/COLO829.lens.base_report.tsv
+
+  - run_id: pvacseq_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    source_kind: truthset
+    genomics: ""
+    orf_method: pVACseq
+    epitope_method: pVACtools
+    format: pvacseq
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/pvacseq/COLO829.full_proteins.fasta
+    metadata_file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/pvacseq/COLO829.MHC_I.all_epitopes.tsv
+    min_rna_depth: 1.0
+    min_rna_vaf: 0.001
+
+  - run_id: nextneopi_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: ENA_PRJNA1134786+CCLE_SRR8615617
+    source_kind: raw_reads
+    genomics: nextNEOpi
+    orf_method: pVACseq
+    epitope_method: nextNEOpi
+    format: nextneopi
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nextneopi/COLO829
+    include_unfiltered: true
+    min_rna_depth: 1.0
+    min_rna_vaf: 0.0001
+
+  - run_id: nfcore_ep_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset
+    source_kind: truthset
+    genomics: ""
+    orf_method: epytope
+    epitope_method: nf-core/epitopeprediction
+    expression_source: none
+    format: nfcore_epitopeprediction
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nfcore_epitopeprediction/COLO829_nfcore_epitopeprediction.tsv
+    metadata_file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nfcore_epitopeprediction/epytope/COLO829.fasta
+
+  - run_id: scanneo2_custom_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    source_kind: truthset
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/COLO829_full_rna/prioritization/custom/custom_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_altsplicing_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: CCLE_SRR8615617
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/COLO829_full_rna/prioritization/altsplicing/altsplicing_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_exitrons_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: CCLE_SRR8615617
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/COLO829_full_rna/prioritization/exitrons/exitrons_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_fusions_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: CCLE_SRR8615617
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/COLO829_full_rna/prioritization/fusions/fusions_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_longindels_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: CCLE_SRR8615617
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/COLO829_full_rna/prioritization/long.indels/long.indels_mhc-I_neoepitopes.txt

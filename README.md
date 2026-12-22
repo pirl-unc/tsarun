@@ -7,32 +7,37 @@
 ```mermaid
 flowchart LR
     A["Case YAML\n(T0, T1, T0+T1 × ILMN, PacBio, ONT)"] --> B["tsarun planner\n(dedup + modality checks + audit log)"]
-    B --> S1["Stage 1: Cancer Genomics\nMagnetar · immunoNX · Nexus · nf-core/sarek\nnf-core/pacsomatic · lrsomatic · EPI2ME · HiFi-WDL · varlociraptor"]
+    B --> S1["Stage 1: Cancer Genomics\nMagnetar · SMaHT-DAC (CWL) · immunoNX · Nexus · nf-core/sarek\nnf-core/pacsomatic · lrsomatic · EPI2ME · HiFi-WDL · varlociraptor"]
     B --> E2E["End-to-End Native TSA\nLENS (RAFT) · nextNEOpi · nf-core/oncoanalyser\nnf-neoant · NeoDisc · pTuneos · EGG · OpenVax"]
     S1 --> S2["Stage 2: ORF / Proteoforms\nvarcode · varcode+oncoref · Isovar · Exacto · moPepGen · iPepGen"]
     S2 --> S3["Stage 3: Epitope Selection\nTopiary · Vaxrank · pVACtools · nf-core/epitopeprediction · ScanNeo2 · SNAF · MuPeXI"]
-    E2E --> M["Stage 4: tsamerge merge --runs runs.json"]
+    E2E --> M["Stage 4: tsamerge merge --runs runs.json --strict-provenance"]
     S2 -. "direct (no Topiary)" .-> M
     S3 --> M
+    M --> S5["Stage 5: Immunopeptidomics\nnf-core/mhcquant · FragPipe · tsamerge verify-ms + run attribution"]
 ```
 
 ## Key Capabilities
 
-1. **Curated Catalog of 40 Real Upstream Pipelines (`tsarun catalog`):**
-   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/epitopeprediction`, `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+1. **Curated Catalog of 51 Real Upstream & Immunopeptidomics Pipelines (`tsarun catalog`):**
+   - **Nextflow:** `nf-core/sarek`, `nf-core/oncoanalyser` (Hartwig WiGiTS + NEO), `nf-core/pacsomatic` (PacBio HiFi), `IntGenomicsLab/lrsomatic` (PacBio & ONT), `epi2me-labs/wf-somatic-variation` (ONT), `epi2me-labs/wf-transcriptomes` (ONT cDNA/dRNA), `nf-core/rnaseq`, `nf-core/rnafusion`, `nf-core/rnasplice`, `nf-core/rnavar`, `nf-core/viralrecon`, `nf-core/epitopeprediction`, `nf-core/mhcquant` (MS immunopeptidomics), `icbi-lab/nextNEOpi`, `pirl-unc/nexus` (`nexus-sr` & `nexus-lr`), `bioinfo-pf-curie/nf-neoant`, `mskcc/NeoQual-nf`.
+   - **CWL:** NIH **SMaHT DAC** (`smaht-dac` from `smaht-dac/main-pipelines` / `calling-pipelines` for ILMN, PacBio HiFi, ONT, and cross-technology hybrid consensus tiering; `smaht-dac-rna` from `smaht-dac/rnaseq-pipelines` for Sentieon STAR/RSEM and PacBio Kinnex `pbmm2`/Iso-Seq/Pigeon).
    - **RAFT / Nextflow:** `LENS` (defaults to `immunoNX` genomics and runs its own native ORF + epitope table without requiring Topiary).
    - **Snakemake:** `ScanNeo2`, `snakemake-workflows/dna-seq-varlociraptor` (native multi-timepoint tumor/normal/relapse), `snakemake-workflows/dna-seq-neoantigen-prediction`, `WestGermanGenomeCenter/pacbio_variants`, `pTuneos`, `EGG` (`epitope_generation_gateway`).
-   - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `PacificBiosciences/HiFi-somatic-WDL`.
-   - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`.
+   - **WDL:** `immunoNX` (`griffithlab/ImmunoNX_protocol`), `gatk4-mutect2-wdl` (`broadinstitute/gatk`), `PacificBiosciences/HiFi-somatic-WDL`.
+   - **Docker / Python / `runplz`:** `openvax/magnetar` (ILMN + PacBio + ONT + hybrid on `runplz`), `openvax/openvax`, `pirl-unc/exacto`, `uclahs-cds/package-moPepGen`, `varcode`, `varcode+oncoref`, `Isovar`, `Topiary`, `Vaxrank`, `pVACtools` (`pVACseq`/`pVACfuse`/`pVACsplice`), `SNAF`, `NeoFuse`, `INTEGRATE-Neo`, `Seq2Neo`, `ProGeo-neo`, `MuPeXI`, `NeoPredPipe`, `NeoDisc`, `NeoFox`, `iPepGen`, and `FragPipe/MSFragger` (headless MS immunopeptidomics feeding `tsamerge verify-ms`).
 2. **Automatic Cross-Wiring & Stage Deduplication:**
    - Run Stage-1 genomics **once** (e.g., `Magnetar` or `nf-core/oncoanalyser` or `Nexus`), then fan out its materialized VCFs, RNA BAMs, fusions, and HLA calls into `varcode`, `varcode+oncoref`, `Isovar`, `Exacto`, `pVACtools`, and `Topiary`.
-   - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id`.
+   - Let self-contained pipelines (`LENS`, `pVACtools`, `nextNEOpi`, `nf-core/oncoanalyser`, `ScanNeo2`) emit their own native epitope tracks **without** forcing them through Topiary — or optionally add Topiary `--external-input` rescoring as a distinct `run_id` (automatically sanitizing LENS v1.9+ reserved columns like `candidate_id` via `tsarun.prep sanitize-lens-for-topiary`).
+   - Automatically stamps exact installed tool versions and provenance `#key=value` comment headers onto Topiary outputs (`tsarun.prep stamp-provenance-header`), enabling `tsarun sniff` exact version reporting and `tsamerge merge --strict-provenance` contradiction enforcement.
+   - Wires Stage-5 immunopeptidomics MS search (`nf-core/mhcquant`, headless `FragPipe`) and post-MS mutant verification (`tsamerge verify-ms` + `compare-runs` run attribution) directly downstream of Stage-4 `tsamerge`.
 3. **Short-Read, Long-Read, Hybrid & Multi-Timepoint Aware:**
    - First-class handling of `ILMN`, `PacBio`, `ONT`, `ILMN+PacBio`, `ILMN+ONT`, and longitudinal `T0`, `T1`, `T0+T1`.
    - Automatically inserts `samtools merge` for hybrid/joint RNA BAMs, `bcftools concat` for joint multi-timepoint VCFs, and companion RNA aligners (`nf-core/rnaseq`, `wf-transcriptomes`) when pairing DNA-only somatic pipelines with `Isovar` or `Exacto`.
    - Explicitly logs every pruned/incompatible combination in `plan.json` and `dag.md` — never silently dropping requested tracks.
-4. **Native `tsamerge` Integration & Safe Execution Backends:**
-   - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
+4. **Native `tsamerge` Integration, `data_source` Provenance & Safe Execution Backends:**
+   - Separates curated data/truthset/vendor origins (`data_source`: `SMaHT_DAC_truthset`, `SEQC2`, `CCLE_SRR8615617`, `SMaHT_UW_Kinnex`, `Tempus`, plus `source_kind`) from executable Stage-1 `genomics` pipelines (`SMaHT-DAC`, `Magnetar`, `immunoNX`, `Nexus`, `nextNEOpi`), and includes `PatientCase.from_pirl_benchmarks_sample()` for `gs://pirl-omics-benchmarks` `sample.json` catalogs.
+   - Emits `<sample>_tsamerge_runs.json` and `<sample>_tsamerge_runs.tsv` directly consumable by `tsamerge merge --runs ...` (preserving `timepoints`, `sequencing`, `data_source`, `genomics`, `orf_method`, `epitope_method`, `cancer_type`, and `expression_source`).
    - Defaults to safe **script bundle emission** (`--backend script`): writes `plan.json`, `dag.md` (with Mermaid diagram), per-pipeline samplesheets/configs under `configs/`, executable per-step scripts under `scripts/`, `run_all.sh`, and a ready-to-dispatch `runplz_app.py` (for Slurm, GCP, AWS, Modal, Brev, Colab, SSH, or local Docker).
    - Supports `--backend local` (topological subprocess execution with output-materialization resume) and `--backend runplz` (cloud/HPC dispatch).
 
@@ -66,9 +71,19 @@ tsarun plan \
   --native-tsa lens --native-tsa nextneopi \
   -o ./out_inline
 
-# Execute locally with output caching/resume, or emit/submit via runplz:
-tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend local
-tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm
+# Sniff cached/pre-existing pipeline outputs & infer generating pipeline + version:
+tsarun sniff /path/to/cached_pipelines --sample-id COLO829 --write-case case_discovered.yaml
+tsarun plan --case case.yaml --experiment exp.yaml --reuse-cache /path/to/cached_pipelines -o ./out
+
+# Execute locally with wave concurrency, live monitoring, and forensic QC report:
+tsarun doctor
+tsarun preflight --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
+tsarun schedule --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml
+tsarun run --case examples/colo829/case_colo829_local.yaml --experiment examples/colo829/experiment_colo829_local.yaml -o ./runs/colo829 --backend local --max-parallel 3
+tsarun preflight --case examples/hcc1395/case_hcc1395_local.yaml --experiment examples/hcc1395/experiment_hcc1395_local.yaml
+tsarun monitor ./runs/colo829 --serve --port 8765
+tsarun report ./runs/colo829
+tsarun run --case case.yaml --experiment exp.yaml -o ./out --backend runplz --runplz-target slurm --budget-usd 45.0
 ```
 
 See [docs/pipeline_catalog.md](docs/pipeline_catalog.md) for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.

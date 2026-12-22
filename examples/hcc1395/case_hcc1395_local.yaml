@@ -1,0 +1,208 @@
+# Real HCC1395 triple-negative breast cancer (BRCA) multi-modality benchmark manifest
+# (Illumina short-read + PacBio MAS-Iso-Seq + ONT direct RNA) structured as a reproducible
+# superset of multi_pipeline_benchmark_20261203.
+# Cleanly separates `data_source` (SEQC2 / WashU / SRA accessions) from executable Stage-1
+# `genomics` pipelines (immunoNX, nextNEOpi).
+sample_id: HCC1395
+cancer_type: BRCA
+genome: GRCh38
+cram_reference: /Users/iskander/data/reference/homo_sapiens/GRCh38.ens115.chr.fa.gz
+ensembl_release: 115
+ensembl_releases: [87, 107, 110, 115]
+hla_alleles:
+  - HLA-A*29:02
+  - HLA-B*08:01
+  - HLA-B*45:01
+  - HLA-C*06:02
+  - HLA-C*07:01
+
+germline_vcf: /Users/iskander/data/hcc1395/germline/variants/annotated.filtered.final.vcf.gz
+germline_sv_vcf: /Users/iskander/data/hcc1395/somatic/sv/manta/diploidSV.vcf.gz
+germline_cache_fasta: /tmp/hcc1395_germline_self_cache.fasta
+netmhcpan_bin: /Users/iskander/code/netmhc-bundle/bin/netMHCpan-4.2
+score_cache: /tmp/tsarun_hcc1395_mhctools_cache.sqlite
+ms_results: /Users/iskander/Downloads/Copy of 2026-12-15_UNC_Biognosys_newFASTA_Results.xlsx
+ms_sheet: Peptide Intensities
+
+timepoints:
+  T0:
+    sample_name: HCC1395
+    datasets:
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        data_source: SEQC2_WashU_RNA
+        source_kind: aligned_reads
+        bam: /Users/iskander/data/hcc1395/rnaseq/alignments/left_align_indels.bam
+        bai: /Users/iskander/data/hcc1395/rnaseq/alignments/left_align_indels.bai
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: MAS-Iso-Seq
+        data_source: SRA_SRR28000130
+        source_kind: aligned_reads
+        cram: /Users/iskander/data/hcc1395/multimodal_rna/HCC1395_SRR28000130_pacbio_masiso.cram
+      - sequencing: ONT
+        role: tumor_rna
+        assay: dRNA
+        data_source: SRA_SRR23456709
+        source_kind: aligned_reads
+        cram: /Users/iskander/data/hcc1395/multimodal_rna/HCC1395_SRR23456709_ont_drna.cram
+    artifacts:
+      - data_source: SEQC2+SEQC2_WashU_RNA
+        source_kind: pipeline_output
+        genomics_pipeline: immunoNX
+        sequencing: [ILMN]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/HCC1395_somatic_pass.vep.vcf
+        vep_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/HCC1395_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/hcc1395/germline/variants/annotated.filtered.final.vcf.gz
+        sv_vcfs:
+          - /Users/iskander/data/hcc1395/somatic/sv/manta/somaticSV.vcf.gz
+        tumor_rna_bam: /Users/iskander/data/hcc1395/rnaseq/alignments/left_align_indels.bam
+        lens_report: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/lens/HCC1395.lens.base_report.tsv
+      - data_source: SEQC2+SRA_SRR28000130
+        source_kind: pipeline_output
+        genomics_pipeline: immunoNX
+        sequencing: [PacBio]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/HCC1395_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/hcc1395/germline/variants/annotated.filtered.final.vcf.gz
+        cram_reference: /Users/iskander/data/reference/homo_sapiens/GRCh38.ens115.chr.fa.gz
+        tumor_rna_bam: /Users/iskander/data/hcc1395/multimodal_rna/HCC1395_SRR28000130_pacbio_masiso.cram
+      - data_source: SEQC2+SRA_SRR23456709
+        source_kind: pipeline_output
+        genomics_pipeline: immunoNX
+        sequencing: [ONT]
+        somatic_vcf: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/inputs/HCC1395_somatic_pass.vep.vcf
+        germline_vcf: /Users/iskander/data/hcc1395/germline/variants/annotated.filtered.final.vcf.gz
+        cram_reference: /Users/iskander/data/reference/homo_sapiens/GRCh38.ens115.chr.fa.gz
+        tumor_rna_bam: /Users/iskander/data/hcc1395/multimodal_rna/HCC1395_SRR23456709_ont_drna.cram
+
+# Pre-materialized HCC1395 external TSA pipeline outputs harmonized alongside fresh tracks in tsamerge
+precomputed_tsa:
+  - run_id: exacto_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    source_kind: pipeline_output
+    genomics: ""
+    orf_method: Exacto
+    epitope_method: tsamerge
+    format: exacto_tsv
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/exacto/HCC1395_antigen_prediction_proteoform_list.tsv
+
+  - run_id: lens_native_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    source_kind: raw_reads
+    genomics: immunoNX
+    orf_method: LENS
+    epitope_method: LENS
+    format: lens_report
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/lens/HCC1395.lens.base_report.tsv
+
+  - run_id: pvacseq_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    source_kind: pipeline_output
+    genomics: immunoNX
+    orf_method: pVACseq
+    epitope_method: pVACtools
+    format: pvacseq
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/pvacseq/HCC1395.full_proteins.fasta
+    metadata_file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/pvacseq/HCC1395.MHC_I.all_epitopes.tsv
+    min_rna_depth: 1.0
+    min_rna_vaf: 0.001
+
+  - run_id: pvacfuse_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2_WashU_RNA
+    source_kind: pipeline_output
+    genomics: immunoNX
+    orf_method: pVACfuse
+    epitope_method: pVACtools
+    format: pvacfuse
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/pvacseq/HCC1395_pvacfuse.fasta
+
+  - run_id: nextneopi_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    source_kind: raw_reads
+    genomics: nextNEOpi
+    orf_method: pVACseq
+    epitope_method: nextNEOpi
+    format: nextneopi
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nextneopi/HCC1395
+    include_unfiltered: true
+    min_rna_depth: 1.0
+    min_rna_vaf: 0.0001
+
+  - run_id: nfcore_ep_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2
+    source_kind: pipeline_output
+    genomics: immunoNX
+    orf_method: epytope
+    epitope_method: nf-core/epitopeprediction
+    expression_source: none
+    format: nfcore_epitopeprediction
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nfcore_epitopeprediction/HCC1395_nfcore_epitopeprediction.tsv
+    metadata_file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/nfcore_epitopeprediction/epytope/HCC1395.fasta
+
+  - run_id: scanneo2_custom_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    source_kind: pipeline_output
+    genomics: immunoNX
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/results/HCC1395/prioritization/custom/custom_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_altsplicing_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2_WashU_RNA
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/results/HCC1395/prioritization/altsplicing/altsplicing_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_exitrons_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2_WashU_RNA
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/results/HCC1395/prioritization/exitrons/exitrons_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_fusions_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2_WashU_RNA
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/results/HCC1395/prioritization/fusions/fusions_mhc-I_neoepitopes.txt
+
+  - run_id: scanneo2_longindels_ilmn_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2_WashU_RNA
+    source_kind: aligned_reads
+    genomics: ""
+    orf_method: ScanNeo2
+    epitope_method: ScanNeo2
+    format: scanneo2
+    file: /Users/iskander/code/isovar/output/exacto_vs_isovar_report/multi_pipeline_benchmark_20261203/pipelines/scanneo2/results/HCC1395/prioritization/long.indels/long.indels_mhc-I_neoepitopes.txt

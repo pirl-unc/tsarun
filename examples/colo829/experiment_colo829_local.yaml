@@ -1,0 +1,128 @@
+# Real runnable local COLO829 multi-pipeline benchmark (superset of multi_pipeline_benchmark_20261203):
+# Runs live varcode, varcode+oncoref (SKCM), Isovar (ILMN and PacBio Kinnex long-read),
+# Vaxrank (ILMN), standalone Isovar (ILMN), and sanitized LENS -> Topiary rescoring
+# (automatically inserting `sanitize-lens-for-topiary` + provenance header stamping), then
+# merges ALL 17 runs (7 fresh + 10 pre-materialized COLO829 external outputs: Exacto, LENS
+# native, pVACseq, nextNEOpi, nf-core/epitopeprediction, ScanNeo2 5 tracks) in tsamerge with
+# `--strict-provenance`, Ensembl [87,107,110,115] I/L WT subtraction, COLO829BL germline marking,
+# MHCflurry scoring, compare-runs, PDF report, and Stage-5 Biognosys DIA-MS `verify-ms` + run attribution.
+name: colo829_multimodal_superset
+profile: local
+mhc_predictor: mhcflurry
+include_precomputed_tsa: true
+run_tsamerge: true
+
+compute:
+  target: local
+  max_parallel: 3
+  budget_usd: 0.0
+  continue_on_error: true
+  allow_partial_merge: true
+
+tsamerge:
+  preset: mutant-only
+  wt_action: filter
+  il_indistinguishable: true
+  germline_action: mark
+  score_mhcflurry: true
+  score_netmhcpan: false
+  selection_mode: union
+  pdf_report: true
+  strict_provenance: true
+
+immunopeptidomics:
+  run_verify_ms: true
+
+tracks:
+  # 1. Varcode alone (DNA-only, single highest-priority isoform per mutation) -> Topiary
+  - run_id: smaht_ilmn_varcode_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset
+    genomics: ""
+    orf_method: varcode
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 2. Varcode + OncoRef representative melanoma (SKCM) bulk RNA (>= 1.0 TPM) -> Topiary
+  - run_id: smaht_ilmn_oncoref_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset
+    genomics: ""
+    orf_method: varcode+oncoref
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+      min_gene_expression: 1.0
+
+  # 3. Patient Illumina RNA (CCLE SRR8615617) via Isovar -> Topiary
+  - run_id: smaht_ilmn_isovar_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
+    orf_method: isovar
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 4. Standalone Isovar (Illumina RNA -> direct tsamerge without Topiary)
+  - run_id: smaht_ilmn_isovar_direct_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
+    orf_method: isovar
+    epitope_method: tsamerge
+
+  # 5. Vaxrank (Illumina RNA vaccine ranking)
+  - run_id: smaht_ilmn_vaxrank_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
+    orf_method: isovar
+    epitope_method: vaxrank
+    mhc_predictor: mhcflurry
+
+  # 6. Patient PacBio Kinnex long-read RNA (SMaHT UW Kinnex aligned via SMaHT-DAC pbmm2) via Isovar -> Topiary
+  - run_id: smaht_pacbio_isovar_topiary_t0
+    timepoints: [T0]
+    sequencing: [PacBio]
+    data_source: SMaHT_DAC_truthset+SMaHT_UW_Kinnex
+    genomics: SMaHT-DAC
+    orf_method: isovar
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 7. LENS native report (immunoNX) -> sanitized -> Topiary rescoring
+  - run_id: lens_ilmn_rescored_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: ENA_PRJNA1134786+CCLE_SRR8615617
+    genomics: immunoNX
+    orf_method: lens
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0

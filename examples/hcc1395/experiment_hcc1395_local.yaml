@@ -1,0 +1,141 @@
+# Real runnable local HCC1395 triple-modality benchmark (ILMN + PacBio MAS-Iso-Seq + ONT dRNA):
+# Runs live varcode, varcode+oncoref (BRCA), Isovar (ILMN, PacBio, ONT), Vaxrank (ILMN),
+# standalone Isovar (ILMN), and sanitized LENS -> Topiary rescoring, then merges ALL 19 runs
+# (8 fresh + 11 pre-materialized HCC1395 external outputs) in tsamerge with `--strict-provenance`,
+# Ensembl [87,107,110,115] I/L WT subtraction, HCC1395BL germline + Manta diploidSV marking,
+# MHCflurry scoring, compare-runs, PDF report, and Stage-5 Biognosys DIA-MS verify-ms + run attribution.
+name: hcc1395_multimodal_superset
+profile: local
+mhc_predictor: mhcflurry
+include_precomputed_tsa: true
+run_tsamerge: true
+
+compute:
+  target: local
+  max_parallel: 3
+  budget_usd: 0.0
+  continue_on_error: true
+  allow_partial_merge: true
+
+tsamerge:
+  preset: mutant-only
+  wt_action: filter
+  il_indistinguishable: true
+  germline_action: mark
+  score_mhcflurry: true
+  score_netmhcpan: false
+  selection_mode: union
+  pdf_report: true
+  strict_provenance: true
+
+immunopeptidomics:
+  run_verify_ms: true
+
+tracks:
+  # 1. Varcode alone (DNA-only, single highest-priority isoform per mutation) -> Topiary
+  - run_id: immunonx_ilmn_varcode_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2
+    genomics: immunoNX
+    orf_method: varcode
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 2. Varcode + OncoRef representative breast cancer (BRCA) bulk RNA (>= 1.0 TPM) -> Topiary
+  - run_id: immunonx_ilmn_oncoref_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2
+    genomics: immunoNX
+    orf_method: varcode+oncoref
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+      min_gene_expression: 1.0
+
+  # 3. Patient Illumina RNA (WashU STAR left_align_indels) via Isovar -> Topiary
+  - run_id: immunonx_ilmn_isovar_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 4. Standalone Isovar (Illumina RNA -> direct tsamerge without Topiary)
+  - run_id: immunonx_ilmn_isovar_direct_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: tsamerge
+
+  # 5. Vaxrank (Illumina RNA vaccine ranking)
+  - run_id: immunonx_ilmn_vaxrank_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: vaxrank
+    mhc_predictor: mhcflurry
+
+  # 6. Patient PacBio MAS-Iso-Seq long-read RNA (SRR28000130) via Isovar -> Topiary
+  - run_id: immunonx_pacbio_isovar_topiary_t0
+    timepoints: [T0]
+    sequencing: [PacBio]
+    data_source: SEQC2+SRA_SRR28000130
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 7. Patient ONT direct RNA (SRR23456709) via Isovar -> Topiary
+  - run_id: immunonx_ont_isovar_topiary_t0
+    timepoints: [T0]
+    sequencing: [ONT]
+    data_source: SEQC2+SRA_SRR23456709
+    genomics: immunoNX
+    orf_method: isovar
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0
+      only_novel_epitopes: true
+      use_germline_vcf: false
+
+  # 8. LENS native report (immunoNX) -> sanitized -> Topiary rescoring
+  - run_id: lens_ilmn_rescored_topiary_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SEQC2+SEQC2_WashU_RNA
+    genomics: immunoNX
+    orf_method: lens
+    epitope_method: topiary
+    mhc_predictor: mhcflurry
+    params:
+      mhc_peptide_lengths: "8-11"
+      percentile_cutoff: 2.0

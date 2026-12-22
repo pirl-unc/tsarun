@@ -5,19 +5,23 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .builders import (
     BuiltCommand,
+    build_canonical_csq_prep_step,
+    build_immunopeptidomics_command,
     build_merge_bam_step,
     build_merge_vcf_step,
+    build_sanitize_lens_prep_step,
     build_stage1_command,
     build_stage2_orf_command,
     build_stage3_epitope_command,
     build_tsamerge_command,
+    build_verify_ms_command,
     format_run_id,
 )
 from .catalog import (
@@ -29,9 +33,11 @@ from .catalog import (
 from .schema import (
     ExperimentSpec,
     PatientCase,
+    PrecomputedTSARun,
     TrackSpec,
     classify_sequencing_modality,
     format_plus,
+    normalize_data_source,
     normalize_sequencing,
     normalize_timepoints,
 )
@@ -41,6 +47,7 @@ TSAMERGE_MANIFEST_FIELDS: tuple[str, ...] = (
     "sample_id",
     "timepoints",
     "sequencing",
+    "data_source",
     "genomics",
     "orf_method",
     "epitope_method",
@@ -49,6 +56,10 @@ TSAMERGE_MANIFEST_FIELDS: tuple[str, ...] = (
     "metadata_file",
     "cancer_type",
     "expression_source",
+    "min_rna_depth",
+    "min_rna_vaf",
+    "min_gene_expression",
+    "include_unfiltered",
     "metadata_json",
 )
 
@@ -67,8 +78,10 @@ class PlannedStep:
     depends_on: tuple[str, ...]
     command: tuple[str, ...]
     shell_command: str
+    input_files: dict[str, str] = field(default_factory=dict)
     outputs: dict[str, str] = field(default_factory=dict)
     generated_files: dict[str, str] = field(default_factory=dict)
+    required_binaries: tuple[str, ...] = ()
     resources: ResourceSpec = ResourceSpec()
     container_image: str = ""
     repo_url: str = ""
@@ -86,8 +99,10 @@ class PlannedStep:
             "depends_on": list(self.depends_on),
             "command": list(self.command),
             "shell_command": self.shell_command,
+            "input_files": dict(self.input_files),
             "outputs": dict(self.outputs),
             "generated_files": sorted(self.generated_files.keys()),
+            "required_binaries": list(self.required_binaries),
             "resources": self.resources.to_dict(),
             "container_image": self.container_image,
             "repo_url": self.repo_url,
@@ -109,9 +124,15 @@ class PlannedTSARun:
     epitope_method: str
     format: str
     file: str
+    data_source: str = ""
     metadata_file: str = ""
     cancer_type: str = ""
     expression_source: str = ""
+    min_rna_depth: float | None = None
+    min_rna_vaf: float | None = None
+    min_gene_expression: float | None = None
+    include_unfiltered: bool | None = None
+    precomputed: bool = False
     metadata: dict[str, str] = field(default_factory=dict)
 
     def to_tsamerge_entry(self, *, relative_to: Path | None = None) -> dict[str, Any]:
@@ -128,6 +149,7 @@ class PlannedTSARun:
             "sample_id": self.sample_id,
             "timepoints": list(self.timepoints),
             "sequencing": list(self.sequencing),
+            "data_source": self.data_source,
             "genomics": self.genomics,
             "orf_method": self.orf_method,
             "epitope_method": self.epitope_method,
@@ -140,6 +162,14 @@ class PlannedTSARun:
             entry["cancer_type"] = self.cancer_type
         if self.expression_source:
             entry["expression_source"] = self.expression_source
+        if self.min_rna_depth is not None:
+            entry["min_rna_depth"] = self.min_rna_depth
+        if self.min_rna_vaf is not None:
+            entry["min_rna_vaf"] = self.min_rna_vaf
+        if self.min_gene_expression is not None:
+            entry["min_gene_expression"] = self.min_gene_expression
+        if self.include_unfiltered is not None:
+            entry["include_unfiltered"] = self.include_unfiltered
         if self.metadata:
             entry["metadata"] = dict(self.metadata)
         return entry
@@ -151,6 +181,7 @@ class PlannedTSARun:
             "sample_id": self.sample_id,
             "timepoints": format_plus(self.timepoints),
             "sequencing": format_plus(self.sequencing),
+            "data_source": self.data_source,
             "genomics": self.genomics,
             "orf_method": self.orf_method,
             "epitope_method": self.epitope_method,
@@ -159,6 +190,14 @@ class PlannedTSARun:
             "metadata_file": str(entry.get("metadata_file", "")),
             "cancer_type": self.cancer_type,
             "expression_source": self.expression_source,
+            "min_rna_depth": "" if self.min_rna_depth is None else str(self.min_rna_depth),
+            "min_rna_vaf": "" if self.min_rna_vaf is None else str(self.min_rna_vaf),
+            "min_gene_expression": "" if self.min_gene_expression is None else str(self.min_gene_expression),
+            "include_unfiltered": (
+                ""
+                if self.include_unfiltered is None
+                else ("true" if self.include_unfiltered else "false")
+            ),
             "metadata_json": json.dumps(self.metadata, sort_keys=True) if self.metadata else "",
         }
 
@@ -225,19 +264,52 @@ class ExecutionPlan:
             _visit(step.step_id)
         return ordered
 
-    def to_tsamerge_manifest(self, *, relative_to: Path | None = None) -> dict[str, Any]:
+    def downstream_dependents(self, step_id: str) -> list[str]:
+        """Return all transitive downstream steps that depend on ``step_id``."""
+        children: dict[str, list[str]] = {s.step_id: [] for s in self.steps}
+        for step in self.steps:
+            for dep in step.depends_on:
+                if dep in children:
+                    children[dep].append(step.step_id)
+        seen: list[str] = []
+        stack = list(children.get(step_id, ()))
+        while stack:
+            cur = stack.pop(0)
+            if cur not in seen:
+                seen.append(cur)
+                stack.extend(children.get(cur, ()))
+        return seen
+
+    def to_tsamerge_manifest(
+        self,
+        *,
+        relative_to: Path | None = None,
+        allowed_run_ids: Collection[str] | None = None,
+    ) -> dict[str, Any]:
         """Return JSON-serializable manifest matching ``tsamerge.adapters.load_runs_manifest``."""
+        runs = [
+            r
+            for r in self.tsa_runs
+            if allowed_run_ids is None or r.run_id in allowed_run_ids
+        ]
         return {
             "sample_id": self.sample_id,
-            "runs": [r.to_tsamerge_entry(relative_to=relative_to) for r in self.tsa_runs],
+            "runs": [r.to_tsamerge_entry(relative_to=relative_to) for r in runs],
         }
 
-    def to_tsamerge_tsv(self, *, relative_to: Path | None = None) -> str:
+    def to_tsamerge_tsv(
+        self,
+        *,
+        relative_to: Path | None = None,
+        allowed_run_ids: Collection[str] | None = None,
+    ) -> str:
         """Render ``runs.tsv`` matching ``tsamerge.adapters.load_runs_manifest``."""
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=list(TSAMERGE_MANIFEST_FIELDS), delimiter="\t", lineterminator="\n")
         writer.writeheader()
         for run in self.tsa_runs:
+            if allowed_run_ids is not None and run.run_id not in allowed_run_ids:
+                continue
             writer.writerow(run.to_tsamerge_tsv_row(relative_to=relative_to))
         return buf.getvalue()
 
@@ -279,12 +351,10 @@ def _check_case_inputs_for_stage1(
     timepoints: Sequence[str],
     sequencing: Sequence[str],
 ) -> tuple[bool, str]:
-    """Validate that ``case`` has required sequencing streams (or pre-materialized artifacts) for ``spec``."""
     ok_seq, reason_seq = spec.supports_sequencing_set(sequencing)
     if not ok_seq:
         return False, reason_seq
 
-    # Verify every requested sequencing technology is actually present for at least one dataset at these timepoints
     avail = set(case.available_sequencing_for(timepoints))
     missing_tech = [s for s in sequencing if s not in avail]
     if missing_tech:
@@ -305,7 +375,18 @@ def _check_case_inputs_for_stage1(
 
 def _infer_expression_source(orf_method: str, cancer_type: str) -> str:
     low = orf_method.strip().lower()
-    if low in {"isovar", "exacto", "lens", "hmftools-neo", "scanneo2", "snaf"}:
+    if low in {
+        "isovar",
+        "exacto",
+        "lens",
+        "hmftools-neo",
+        "scanneo2",
+        "snaf",
+        "pvacfuse",
+        "pvacsplice",
+        "neofuse",
+        "ipepgen",
+    }:
         return "patient_rna"
     if low in {"varcode+oncoref", "oncoref"}:
         return f"oncoref:{cancer_type}" if cancer_type else "oncoref"
@@ -341,6 +422,7 @@ class _PlanBuilder:
                 step_id=run.step_id,
                 timepoints=run.timepoints,
                 sequencing=run.sequencing,
+                data_source=run.data_source,
                 genomics=run.genomics,
                 orf_method=run.orf_method,
                 epitope_method=run.epitope_method,
@@ -349,6 +431,11 @@ class _PlanBuilder:
                 metadata_file=run.metadata_file,
                 cancer_type=run.cancer_type,
                 expression_source=run.expression_source,
+                min_rna_depth=run.min_rna_depth,
+                min_rna_vaf=run.min_rna_vaf,
+                min_gene_expression=run.min_gene_expression,
+                include_unfiltered=run.include_unfiltered,
+                precomputed=run.precomputed,
                 metadata=run.metadata,
             )
         self.seen_run_ids.add(run.run_id)
@@ -384,7 +471,6 @@ class _PlanBuilder:
         deps: list[str],
         profile: str,
     ) -> tuple[str | None, list[str], str]:
-        """Ensure a materialized ``tumor_rna_bam`` exists (reusing Stage-1, existing BAM, companion RNA aligner, or ``samtools merge``)."""
         if artifacts.get("tumor_rna_bam"):
             return artifacts["tumor_rna_bam"], deps, ""
 
@@ -395,8 +481,8 @@ class _PlanBuilder:
         bam_paths: list[str] = []
         new_deps = list(deps)
         for ds in rna_datasets:
-            if ds.bam:
-                bam_paths.append(ds.bam)
+            if ds.bam or ds.cram:
+                bam_paths.append(ds.bam or ds.cram)
             elif ds.sequencing == "ILMN":
                 rna_spec = get_pipeline("nf-core/rnaseq")
                 sid = _slug(f"s1_rnaseq_{format_plus(tps)}_{ds.sequencing}")
@@ -421,8 +507,10 @@ class _PlanBuilder:
                         depends_on=(),
                         command=built.command,
                         shell_command=built.shell_command,
+                        input_files={k: v for k, v in (("reads_1", ds.reads_1), ("reads_2", ds.reads_2)) if v},
                         outputs=built.outputs,
                         generated_files=built.generated_files,
+                        required_binaries=built.required_binaries,
                         resources=rna_spec.resources,
                         container_image=rna_spec.container_image,
                         repo_url=rna_spec.repo_url,
@@ -455,12 +543,50 @@ class _PlanBuilder:
                         depends_on=(),
                         command=built.command,
                         shell_command=built.shell_command,
+                        input_files={"reads_1": ds.reads_1} if ds.reads_1 else {},
                         outputs=built.outputs,
                         generated_files=built.generated_files,
+                        required_binaries=built.required_binaries,
                         resources=rna_spec.resources,
                         container_image=rna_spec.container_image,
                         repo_url=rna_spec.repo_url,
                         notes="Companion ONT transcriptome alignment inserted automatically.",
+                    )
+                )
+                new_deps.append(step.step_id)
+                bam_paths.append(step.outputs["tumor_rna_bam"])
+            elif ds.sequencing == "PacBio":
+                rna_spec = get_pipeline("smaht-dac-rna")
+                sid = _slug(f"s1_smaht_dac_rna_{format_plus(tps)}_{ds.sequencing}")
+                built = build_stage1_command(
+                    rna_spec,
+                    step_id=sid,
+                    case=self.case,
+                    timepoints=tps,
+                    sequencing=(ds.sequencing,),
+                    out_dir=self.out_dir,
+                    profile=profile,
+                )
+                step = self._add_step(
+                    PlannedStep(
+                        step_id=sid,
+                        stage="genomics",
+                        pipeline_id=rna_spec.id,
+                        display_name=rna_spec.display_name,
+                        engine=rna_spec.engine,
+                        timepoints=tps,
+                        sequencing=(ds.sequencing,),
+                        depends_on=(),
+                        command=built.command,
+                        shell_command=built.shell_command,
+                        input_files={"reads_1": ds.reads_1} if ds.reads_1 else {},
+                        outputs=built.outputs,
+                        generated_files=built.generated_files,
+                        required_binaries=built.required_binaries,
+                        resources=rna_spec.resources,
+                        container_image=rna_spec.container_image,
+                        repo_url=rna_spec.repo_url,
+                        notes="Companion SMaHT DAC PacBio Kinnex RNA CWL alignment inserted automatically.",
                     )
                 )
                 new_deps.append(step.step_id)
@@ -489,61 +615,104 @@ class _PlanBuilder:
                 depends_on=tuple(dict.fromkeys(new_deps)),
                 command=built_merge.command,
                 shell_command=built_merge.shell_command,
+                input_files={f"bam_{i}": p for i, p in enumerate(bam_paths, 1)},
                 outputs=built_merge.outputs,
+                required_binaries=built_merge.required_binaries,
                 resources=ResourceSpec(cpus=8, memory_gb=16, disk_gb=80),
                 notes="Merge multi-modality or multi-timepoint tumor RNA BAMs for joint RNA-aware ORF reconstruction.",
             )
         )
         return merge_step.outputs["tumor_rna_bam"], [merge_step.step_id], ""
 
+    def _dataset_data_source(self, tps: tuple[str, ...], seq: tuple[str, ...]) -> str:
+        sources: list[str] = []
+        for role in ("tumor_dna", "normal_dna", "tumor_rna", "normal_rna"):
+            for ds in self.case.datasets_for(tps, role, seq):
+                if ds.data_source:
+                    sources.append(ds.data_source)
+        return normalize_data_source("+".join(sources)) if sources else ""
+
     def _ensure_stage1(
         self,
         *,
         genomics_name: str,
+        data_source: str,
         tps: tuple[str, ...],
         seq: tuple[str, ...],
         profile: str,
         params: dict[str, Any],
         allow_joint_merge: bool,
-    ) -> tuple[dict[str, str] | None, list[str], str, PipelineSpec | None, str]:
-        """Materialize (or reuse precomputed) Stage-1 genomics artifacts.
-
-        Returns ``(artifacts_map, dep_step_ids, genomics_display_name, spec_or_none, error_reason)``.
-        """
-        # 1. Precomputed / pre-materialized artifacts already on PatientCase
+    ) -> tuple[dict[str, str] | None, list[str], str, str, str, PipelineSpec | None, str]:
         if genomics_name.lower() in {"", "precomputed", "existing", "artifacts"}:
-            pre = self.case.find_materialized_artifacts(tps, seq)
+            pre = self.case.find_materialized_artifacts(tps, seq, data_source=data_source)
             if pre is None:
-                return None, [], "", None, f"No pre-materialized artifacts found for {format_plus(seq)} at {format_plus(tps)}"
-            return pre.as_artifact_map(), [], pre.genomics_pipeline or "precomputed", None, ""
+                return (
+                    None,
+                    [],
+                    "",
+                    data_source,
+                    "",
+                    None,
+                    f"No pre-materialized artifacts found for {format_plus(seq)} at {format_plus(tps)}",
+                )
+            resolved_src = normalize_data_source(data_source or pre.data_source)
+            gen_disp = pre.genomics_pipeline if (pre.genomics_pipeline or resolved_src) else "precomputed"
+            return pre.as_artifact_map(), [], gen_disp, resolved_src, pre.source_kind, None, ""
 
-        spec = resolve_pipeline_for_sequencing(genomics_name, seq)
+        # Check if case has pre-materialized artifacts matching the requested genomics label directly
+        direct_pre = self.case.find_materialized_artifacts(
+            tps, seq, genomics_pipeline=genomics_name, data_source=data_source
+        )
+        try:
+            spec: PipelineSpec | None = resolve_pipeline_for_sequencing(genomics_name, seq)
+        except KeyError:
+            spec = None
+        if direct_pre is not None:
+            disp = spec.display_name if spec is not None else (direct_pre.genomics_pipeline or genomics_name)
+            resolved_src = normalize_data_source(data_source or direct_pre.data_source)
+            return direct_pre.as_artifact_map(), [], disp, resolved_src, direct_pre.source_kind, spec, ""
+        if spec is None:
+            return (
+                None,
+                [],
+                genomics_name,
+                data_source,
+                "",
+                None,
+                f"Unknown genomics pipeline {genomics_name!r} and no matching pre-materialized artifacts",
+            )
 
-        # Check if case already has pre-materialized artifacts specifically for this genomics pipeline
-        pre_match = self.case.find_materialized_artifacts(tps, seq, genomics_pipeline=spec.display_name)
+        pre_match = self.case.find_materialized_artifacts(
+            tps, seq, genomics_pipeline=spec.display_name, data_source=data_source
+        )
         if pre_match is None:
-            pre_match = self.case.find_materialized_artifacts(tps, seq, genomics_pipeline=spec.id)
+            pre_match = self.case.find_materialized_artifacts(
+                tps, seq, genomics_pipeline=spec.id, data_source=data_source
+            )
         if pre_match is not None:
-            return pre_match.as_artifact_map(), [], spec.display_name, spec, ""
+            resolved_src = normalize_data_source(data_source or pre_match.data_source)
+            return pre_match.as_artifact_map(), [], spec.display_name, resolved_src, pre_match.source_kind, spec, ""
 
-        # 2. Multi-timepoint joint handling
         if len(tps) > 1 and not spec.supports_multi_timepoint:
             if not allow_joint_merge:
                 return (
                     None,
                     [],
                     spec.display_name,
+                    data_source,
+                    "",
                     spec,
                     f"{spec.id} does not natively support joint multi-timepoint ({format_plus(tps)}) runs",
                 )
-            # Run Stage 1 per timepoint and merge somatic VCFs (+ RNA BAMs if present)
             sub_deps: list[str] = []
             somatic_vcfs: list[str] = []
             rna_bams: list[str] = []
             merged_arts: dict[str, str] = {}
+            sub_sources: list[str] = []
             for single_tp in tps:
-                sub_arts, deps_i, _, _, err_i = self._ensure_stage1(
+                sub_arts, deps_i, _, sub_src_i, _, _, err_i = self._ensure_stage1(
                     genomics_name=genomics_name,
+                    data_source=data_source,
                     tps=(single_tp,),
                     seq=seq,
                     profile=profile,
@@ -551,7 +720,9 @@ class _PlanBuilder:
                     allow_joint_merge=False,
                 )
                 if err_i or sub_arts is None:
-                    return None, [], spec.display_name, spec, err_i
+                    return None, [], spec.display_name, data_source, "", spec, err_i
+                if sub_src_i:
+                    sub_sources.append(sub_src_i)
                 sub_deps.extend(deps_i)
                 if sub_arts.get("somatic_vcf"):
                     somatic_vcfs.append(sub_arts["somatic_vcf"])
@@ -582,7 +753,9 @@ class _PlanBuilder:
                         depends_on=tuple(dict.fromkeys(sub_deps)),
                         command=built_vcf.command,
                         shell_command=built_vcf.shell_command,
+                        input_files={f"vcf_{i}": p for i, p in enumerate(somatic_vcfs, 1)},
                         outputs=built_vcf.outputs,
+                        required_binaries=built_vcf.required_binaries,
                         resources=ResourceSpec(cpus=4, memory_gb=16, disk_gb=50),
                         notes=f"Combine per-timepoint {spec.display_name} somatic VCFs across {format_plus(tps)}.",
                     )
@@ -604,19 +777,21 @@ class _PlanBuilder:
                         depends_on=tuple(dict.fromkeys(sub_deps)),
                         command=built_bam.command,
                         shell_command=built_bam.shell_command,
+                        input_files={f"bam_{i}": p for i, p in enumerate(rna_bams, 1)},
                         outputs=built_bam.outputs,
+                        required_binaries=built_bam.required_binaries,
                         resources=ResourceSpec(cpus=8, memory_gb=16, disk_gb=100),
                         notes=f"Merge per-timepoint {spec.display_name} RNA BAMs across {format_plus(tps)}.",
                     )
                 )
                 merged_arts["tumor_rna_bam"] = bam_step.outputs["tumor_rna_bam"]
                 joint_deps.append(bam_step.step_id)
-            return merged_arts, joint_deps, spec.display_name, spec, ""
+            joint_src = normalize_data_source(data_source or "+".join(sub_sources))
+            return merged_arts, joint_deps, spec.display_name, joint_src, "pipeline_output", spec, ""
 
-        # 3. Normal single-step Stage-1 validation & scheduling
         ok, err = _check_case_inputs_for_stage1(spec, self.case, tps, seq)
         if not ok:
-            return None, [], spec.display_name, spec, err
+            return None, [], spec.display_name, data_source, "", spec, err
 
         sid = _slug(f"s1_{spec.id}_{format_plus(tps)}_{format_plus(seq)}")
         built = build_stage1_command(
@@ -629,6 +804,11 @@ class _PlanBuilder:
             profile=profile,
             params=params,
         )
+        in_files: dict[str, str] = {}
+        for role in ("tumor_dna", "normal_dna", "tumor_rna", "normal_rna"):
+            for idx, ds in enumerate(self.case.datasets_for(tps, role, seq), 1):
+                if ds.primary_path:
+                    in_files[f"{role}_{ds.sequencing}_{idx}"] = ds.primary_path
         stage_name = "end_to_end" if spec.category == "tsa_end_to_end" else "genomics"
         step = self._add_step(
             PlannedStep(
@@ -642,15 +822,18 @@ class _PlanBuilder:
                 depends_on=(),
                 command=built.command,
                 shell_command=built.shell_command,
+                input_files=in_files,
                 outputs=built.outputs,
                 generated_files=built.generated_files,
+                required_binaries=built.required_binaries,
                 resources=spec.resources,
                 container_image=spec.container_image,
                 repo_url=spec.repo_url,
                 notes=spec.notes,
             )
         )
-        return dict(step.outputs), [step.step_id], spec.display_name, spec, ""
+        resolved_src = normalize_data_source(data_source or self._dataset_data_source(tps, seq))
+        return dict(step.outputs), [step.step_id], spec.display_name, resolved_src, "pipeline_output", spec, ""
 
     def plan_track(self, track: TrackSpec) -> None:
         tps = track.timepoints or self.case.sorted_timepoints()[:1] or ("T0",)
@@ -660,16 +843,18 @@ class _PlanBuilder:
         cancer_type = track.cancer_type or self.case.cancer_type
 
         gen_raw = track.genomics.strip()
+        src_raw = track.data_source.strip()
         orf_raw = track.orf_method.strip()
         epi_raw = track.epitope_method.strip()
 
-        # Case A: Native end-to-end TSA pipeline (e.g. LENS native, nextNEOpi, nf-core/oncoanalyser, OpenVax)
+        # Case A: Native end-to-end TSA pipeline
         is_native_epitope = epi_raw.lower() in {"", "native"} and not orf_raw
         if gen_raw and is_native_epitope:
             spec = resolve_pipeline_for_sequencing(gen_raw, seq)
             if spec.has_native_epitopes and "genomics" in spec.stages:
-                arts, deps, _, _, err = self._ensure_stage1(
+                arts, deps, _, resolved_src, src_kind, _, err = self._ensure_stage1(
                     genomics_name=gen_raw,
+                    data_source=src_raw,
                     tps=tps,
                     seq=seq,
                     profile=profile,
@@ -689,12 +874,17 @@ class _PlanBuilder:
                 gen_label = spec.default_upstream_genomics or spec.display_name
                 run_id = track.run_id or format_run_id(
                     genomics=gen_label,
+                    data_source=resolved_src,
                     orf_method=spec.default_orf_method,
                     epitope_method=spec.default_epitope_method,
                     sequencing=seq,
                     timepoints=tps,
                 )
                 if spec.tsamerge_format and arts.get("tsa_output"):
+                    meta_a = {"pipeline_id": spec.id, "engine": spec.engine}
+                    eff_kind = track.source_kind or src_kind
+                    if eff_kind:
+                        meta_a["source_kind"] = eff_kind
                     self._register_run(
                         PlannedTSARun(
                             run_id=run_id,
@@ -702,6 +892,7 @@ class _PlanBuilder:
                             step_id=deps[0] if deps else "",
                             timepoints=tps,
                             sequencing=seq,
+                            data_source=resolved_src,
                             genomics=gen_label,
                             orf_method=spec.default_orf_method,
                             epitope_method=spec.default_epitope_method,
@@ -710,20 +901,24 @@ class _PlanBuilder:
                             metadata_file=arts.get("metadata_file", ""),
                             cancer_type=cancer_type,
                             expression_source=_infer_expression_source(spec.default_orf_method, cancer_type),
-                            metadata={"pipeline_id": spec.id, "engine": spec.engine},
+                            metadata=meta_a,
                         )
                     )
                 return
 
-        # Case B: Composable Stage 1 -> Stage 2 (ORF) -> Stage 3 (Epitope)
-        # Step 1: Materialize Stage-1 genomics artifacts
-        allow_joint_merge = not (
-            gen_raw
-            and resolve_pipeline_for_sequencing(gen_raw, seq).has_native_epitopes
-            and orf_raw.lower() in {"lens", "hmftools-neo"}
-        )
-        arts, deps, gen_display, gen_spec, err = self._ensure_stage1(
+        # Case B: Composable Stage 1 -> Stage 2 -> Stage 3
+        allow_joint_merge = True
+        if gen_raw:
+            try:
+                tmp_spec = resolve_pipeline_for_sequencing(gen_raw, seq)
+                if tmp_spec.has_native_epitopes and orf_raw.lower() in {"lens", "hmftools-neo"}:
+                    allow_joint_merge = False
+            except KeyError:
+                pass
+
+        arts, deps, gen_display, resolved_src, src_kind, gen_spec, err = self._ensure_stage1(
             genomics_name=gen_raw,
+            data_source=src_raw,
             tps=tps,
             seq=seq,
             profile=profile,
@@ -734,7 +929,7 @@ class _PlanBuilder:
             self._skip(
                 tps=tps,
                 seq=seq,
-                genomics=gen_display or gen_raw,
+                genomics=gen_display or gen_raw or src_raw,
                 orf_method=orf_raw,
                 epitope_method=epi_raw,
                 reason=err,
@@ -745,8 +940,9 @@ class _PlanBuilder:
         working_deps = list(deps)
         if gen_spec is not None and gen_spec.id == "lens" and gen_spec.default_upstream_genomics:
             gen_display = gen_spec.default_upstream_genomics
+        origin_slug = gen_display or resolved_src or "source"
+        eff_source_kind = track.source_kind or src_kind
 
-        # Step 2: Resolve ORF & Epitope specs
         orf_spec: PipelineSpec | None = None
         if orf_raw and orf_raw.lower() not in {"native", "none"}:
             orf_spec = get_pipeline(orf_raw)
@@ -777,9 +973,23 @@ class _PlanBuilder:
                 )
                 return
 
-        # Determine if RNA BAM is needed and wire it (existing BAM, companion aligner, or hybrid merge)
+        # Wire external report directly from precomputed_tsa if e.g. LENS -> Topiary or Exacto -> Topiary
+        if orf_spec is not None and orf_spec.id in {"lens", "exacto", "pvactools"} and not (
+            working_arts.get("lens_report") or working_arts.get("exacto_tsv") or working_arts.get("pvacseq_tsv")
+        ):
+            for pre in self.case.precomputed_tsa:
+                if orf_spec.id == "lens" and pre.format in {"lens", "lens_report"}:
+                    working_arts["lens_report"] = pre.file
+                    break
+                if orf_spec.id == "exacto" and pre.format in {"exacto_tsv", "exacto_proteoform_tsv"}:
+                    working_arts["exacto_tsv"] = pre.file
+                    break
+                if orf_spec.id == "pvactools" and pre.metadata_file:
+                    working_arts["pvacseq_tsv"] = pre.metadata_file
+                    break
+
         needs_rna = (
-            (orf_spec is not None and "tumor_rna_bam" in orf_spec.required_inputs)
+            (orf_spec is not None and "tumor_rna_bam" in orf_spec.required_inputs and not working_arts.get("exacto_tsv"))
             or (epi_spec is not None and "tumor_rna_bam" in epi_spec.required_inputs)
         )
         if needs_rna:
@@ -801,8 +1011,11 @@ class _PlanBuilder:
                 )
                 return
             working_arts["tumor_rna_bam"] = rna_bam
+            if not src_raw:
+                rna_srcs = [ds.data_source for ds in self.case.datasets_for(tps, "tumor_rna", seq) if ds.data_source]
+                if rna_srcs:
+                    resolved_src = normalize_data_source("+".join([p for p in (resolved_src, *rna_srcs) if p]))
 
-        # Check required somatic_vcf / vep_vcf / cancer_type inputs
         if orf_spec is not None and "somatic_vcf" in orf_spec.required_inputs and not working_arts.get("somatic_vcf"):
             self._skip(
                 tps=tps,
@@ -824,29 +1037,28 @@ class _PlanBuilder:
             )
             return
 
-        # Decide whether Topiary orchestrates Stage-2 directly (varcode, varcode+oncoref, isovar)
-        # or sits downstream of an explicit Stage-2 step (exacto, mopepgen, lens, pvactools)
         topiary_direct_orfs = {"varcode", "varcode+oncoref", "isovar"}
         skip_separate_stage2 = (
             epi_spec is not None
-            and epi_spec.id == "topiary"
             and orf_spec is not None
-            and orf_spec.id in topiary_direct_orfs
+            and (
+                (epi_spec.id == "topiary" and orf_spec.id in topiary_direct_orfs)
+                or (epi_spec.id == "vaxrank" and orf_spec.id == "isovar")
+            )
         )
-
-        # Also skip separate Stage-2 if Stage-1 already produced the exact external report (e.g. LENS -> Topiary)
         stage1_already_made_orf = (
             orf_spec is not None
-            and gen_spec is not None
-            and orf_spec.id == gen_spec.id
-            and bool(working_arts.get("tsa_output"))
+            and (
+                (gen_spec is not None and orf_spec.id == gen_spec.id and bool(working_arts.get("tsa_output")))
+                or (orf_spec.id == "lens" and bool(working_arts.get("lens_report")))
+                or (orf_spec.id == "exacto" and bool(working_arts.get("exacto_tsv")))
+            )
         )
 
         stage2_step: PlannedStep | None = None
         if orf_spec is not None and not skip_separate_stage2 and not stage1_already_made_orf:
-            # Guard: only build Stage-2 for actual Stage-2 ORF tools
             if orf_spec.id in {"varcode", "varcode+oncoref", "isovar", "exacto", "mopepgen", "ipepgen"}:
-                s2_id = _slug(f"s2_{gen_display}_{orf_spec.id}_{format_plus(tps)}_{format_plus(seq)}")
+                s2_id = _slug(f"s2_{origin_slug}_{orf_spec.id}_{format_plus(tps)}_{format_plus(seq)}")
                 built2: BuiltCommand = build_stage2_orf_command(
                     orf_spec,
                     step_id=s2_id,
@@ -859,6 +1071,11 @@ class _PlanBuilder:
                     cancer_type=cancer_type,
                     params=track.params,
                 )
+                s2_inputs = {
+                    k: v
+                    for k, v in working_arts.items()
+                    if k in {"somatic_vcf", "germline_vcf", "sv_vcf", "tumor_rna_bam"} and v
+                }
                 stage2_step = self._add_step(
                     PlannedStep(
                         step_id=s2_id,
@@ -871,8 +1088,10 @@ class _PlanBuilder:
                         depends_on=tuple(dict.fromkeys(working_deps)),
                         command=built2.command,
                         shell_command=built2.shell_command,
+                        input_files=s2_inputs,
                         outputs=built2.outputs,
                         generated_files=built2.generated_files,
+                        required_binaries=built2.required_binaries,
                         resources=orf_spec.resources,
                         container_image=orf_spec.container_image,
                         repo_url=orf_spec.repo_url,
@@ -882,7 +1101,6 @@ class _PlanBuilder:
                 working_arts.update(stage2_step.outputs)
                 working_deps = [stage2_step.step_id]
 
-        # Step 3: If no Stage-3 epitope selector (e.g. Exacto -> tsamerge, Isovar -> tsamerge, iPepGen -> tsamerge)
         if epi_spec is None:
             if stage2_step is None or orf_spec is None:
                 self._skip(
@@ -897,12 +1115,17 @@ class _PlanBuilder:
             epi_label = "tsamerge" if epi_raw.lower() in {"", "tsamerge"} else epi_raw
             run_id = track.run_id or format_run_id(
                 genomics=gen_display,
+                data_source=resolved_src,
                 orf_method=orf_spec.display_name,
                 epitope_method=epi_label,
                 sequencing=seq,
                 timepoints=tps,
             )
-            if orf_spec.tsamerge_format and working_arts.get("tsa_output"):
+            tsa_fmt = "isovar_csv" if orf_spec.id == "isovar" else orf_spec.tsamerge_format
+            if tsa_fmt and working_arts.get("tsa_output"):
+                meta_s2 = {"pipeline_id": orf_spec.id, "engine": orf_spec.engine}
+                if eff_source_kind:
+                    meta_s2["source_kind"] = eff_source_kind
                 self._register_run(
                     PlannedTSARun(
                         run_id=run_id,
@@ -910,19 +1133,19 @@ class _PlanBuilder:
                         step_id=stage2_step.step_id,
                         timepoints=tps,
                         sequencing=seq,
+                        data_source=resolved_src,
                         genomics=gen_display,
                         orf_method=orf_spec.display_name,
                         epitope_method=epi_label,
-                        format=orf_spec.tsamerge_format,
+                        format=tsa_fmt,
                         file=working_arts["tsa_output"],
                         cancer_type=cancer_type if orf_spec.id == "varcode+oncoref" else "",
                         expression_source=_infer_expression_source(orf_spec.display_name, cancer_type),
-                        metadata={"pipeline_id": orf_spec.id, "engine": orf_spec.engine},
+                        metadata=meta_s2,
                     )
                 )
             return
 
-        # Step 3b: Schedule Stage-3 epitope selection
         if "somatic_vcf" in epi_spec.required_inputs and not working_arts.get("somatic_vcf"):
             self._skip(
                 tps=tps,
@@ -944,12 +1167,84 @@ class _PlanBuilder:
             )
             return
 
+        # Automatically pre-filter VEP VCF to canonical/MANE coding CSQ entries for nf-core/epitopeprediction
+        if epi_spec.id == "nf-core/epitopeprediction" and not working_arts.get("canon_vep_vcf"):
+            src_vcf = working_arts.get("vep_vcf") or working_arts.get("somatic_vcf", "")
+            if src_vcf:
+                prep_sid = _slug(f"prep_canon_csq_{origin_slug}_{format_plus(tps)}_{format_plus(seq)}")
+                built_prep = build_canonical_csq_prep_step(step_id=prep_sid, input_vcf=src_vcf, out_dir=self.out_dir)
+                prep_step = self._add_step(
+                    PlannedStep(
+                        step_id=prep_sid,
+                        stage="prep",
+                        pipeline_id="canonical-csq-filter",
+                        display_name="Canonical CSQ filter",
+                        engine="python",
+                        timepoints=tps,
+                        sequencing=seq,
+                        depends_on=tuple(dict.fromkeys(working_deps)),
+                        command=built_prep.command,
+                        shell_command=built_prep.shell_command,
+                        input_files={"vep_vcf": src_vcf},
+                        outputs=built_prep.outputs,
+                        required_binaries=built_prep.required_binaries,
+                        resources=ResourceSpec(cpus=2, memory_gb=4, disk_gb=5),
+                        notes="Pre-filter VEP CSQ to canonical/MANE protein-coding entries for epytope.",
+                    )
+                )
+                working_arts["canon_vep_vcf"] = prep_step.outputs["canon_vep_vcf"]
+                working_deps = [prep_step.step_id]
+
+        # Automatically sanitize LENS v1.9+ reserved occurrence columns (e.g. candidate_id) before Topiary
+        if (
+            epi_spec.id == "topiary"
+            and orf_spec is not None
+            and orf_spec.id == "lens"
+            and working_arts.get("lens_report")
+            and not working_arts.get("sanitized_lens_report")
+        ):
+            src_lens = working_arts["lens_report"]
+            prep_sid = _slug(f"prep_sanitize_lens_{origin_slug}_{format_plus(tps)}_{format_plus(seq)}")
+            built_lens_prep = build_sanitize_lens_prep_step(
+                step_id=prep_sid,
+                input_lens=src_lens,
+                out_dir=self.out_dir,
+            )
+            lens_prep_step = self._add_step(
+                PlannedStep(
+                    step_id=prep_sid,
+                    stage="prep",
+                    pipeline_id="sanitize-lens-for-topiary",
+                    display_name="Sanitize LENS for Topiary",
+                    engine="python",
+                    timepoints=tps,
+                    sequencing=seq,
+                    depends_on=tuple(dict.fromkeys(working_deps)),
+                    command=built_lens_prep.command,
+                    shell_command=built_lens_prep.shell_command,
+                    input_files={"lens_report": src_lens},
+                    outputs=built_lens_prep.outputs,
+                    required_binaries=built_lens_prep.required_binaries,
+                    resources=ResourceSpec(cpus=1, memory_gb=2, disk_gb=2),
+                    notes="Losslessly rename Topiary-reserved columns (e.g. candidate_id -> lens_candidate_id) in LENS v1.9+ reports.",
+                )
+            )
+            working_arts["sanitized_lens_report"] = lens_prep_step.outputs["sanitized_lens_report"]
+            working_deps = [lens_prep_step.step_id]
+
         orf_label = (
             orf_spec.display_name
             if orf_spec is not None
             else (epi_spec.default_orf_method or orf_raw or "varcode")
         )
-        s3_id = _slug(f"s3_{gen_display}_{orf_label}_{epi_spec.id}_{format_plus(tps)}_{format_plus(seq)}")
+        eff_topiary_mode = (
+            str(track.params.get("output_mode") or self.experiment.topiary_output_mode or "fragments").strip().lower()
+            if epi_spec.id == "topiary"
+            else "fragments"
+        )
+        s3_id = _slug(f"s3_{origin_slug}_{orf_label}_{epi_spec.id}_{format_plus(tps)}_{format_plus(seq)}")
+        if track.run_id and s3_id in self.steps:
+            s3_id = _slug(f"s3_{track.run_id}")
         built3 = build_stage3_epitope_command(
             epi_spec,
             step_id=s3_id,
@@ -960,10 +1255,19 @@ class _PlanBuilder:
             out_dir=self.out_dir,
             orf_method=orf_label,
             mhc_predictor=mhc_pred,
+            topiary_output_mode=eff_topiary_mode,
             cancer_type=cancer_type,
+            data_source=resolved_src,
+            genomics=gen_display,
             profile=profile,
             params=track.params,
         )
+        s3_inputs = {
+            k: v
+            for k, v in working_arts.items()
+            if k in {"somatic_vcf", "vep_vcf", "canon_vep_vcf", "germline_vcf", "sv_vcf", "tumor_rna_bam", "lens_report", "sanitized_lens_report", "exacto_tsv", "pvacseq_tsv", "orf_fragments"}
+            and v
+        }
         stage3_step = self._add_step(
             PlannedStep(
                 step_id=s3_id,
@@ -976,27 +1280,60 @@ class _PlanBuilder:
                 depends_on=tuple(dict.fromkeys(working_deps)),
                 command=built3.command,
                 shell_command=built3.shell_command,
+                input_files=s3_inputs,
                 outputs=built3.outputs,
                 generated_files=built3.generated_files,
+                required_binaries=built3.required_binaries,
                 resources=epi_spec.resources,
                 container_image=epi_spec.container_image,
                 repo_url=epi_spec.repo_url,
                 notes=epi_spec.notes,
             )
         )
+        eff_epi_display = (
+            "tsamerge"
+            if (epi_spec.id == "topiary" and eff_topiary_mode == "fragments_only")
+            else epi_spec.display_name
+        )
+        eff_tsa_fmt = (
+            "topiary_predictions"
+            if (epi_spec.id == "topiary" and eff_topiary_mode == "predictions")
+            else epi_spec.tsamerge_format
+        )
         run_id = track.run_id or format_run_id(
             genomics=gen_display,
+            data_source=resolved_src,
             orf_method=orf_label,
-            epitope_method=epi_spec.display_name,
+            epitope_method=eff_epi_display,
             sequencing=seq,
             timepoints=tps,
         )
-        if epi_spec.tsamerge_format and stage3_step.outputs.get("tsa_output"):
+        if eff_tsa_fmt and stage3_step.outputs.get("tsa_output"):
             meta: dict[str, str] = {"pipeline_id": epi_spec.id, "engine": epi_spec.engine}
+            if eff_source_kind:
+                meta["source_kind"] = eff_source_kind
             if epi_spec.id == "topiary":
-                meta["mhc_predictor"] = mhc_pred
+                meta["topiary_output_mode"] = eff_topiary_mode
+                if eff_topiary_mode != "fragments_only":
+                    eff_meta_pred = mhc_pred
+                    if (
+                        orf_label.strip().lower() == "lens"
+                        and str(track.params.get("external_policy") or "rescore") == "rescore"
+                        and mhc_pred.strip().lower() == "mhcflurry"
+                        and not track.params.get("allow_flank_predictor")
+                    ):
+                        eff_meta_pred = "mhcflurry-affinity"
+                    meta["mhc_predictor"] = eff_meta_pred
             if classify_sequencing_modality(seq) != "unspecified":
                 meta["sequencing_modality"] = classify_sequencing_modality(seq)
+            min_gene_expr: float | None = None
+            if epi_spec.id == "topiary":
+                if "min_gene_expression" in track.params:
+                    raw_mge = track.params["min_gene_expression"]
+                    if raw_mge is not None and raw_mge is not False and str(raw_mge).strip() != "":
+                        min_gene_expr = float(raw_mge)
+                elif orf_label.lower() == "varcode+oncoref":
+                    min_gene_expr = 1.0
             self._register_run(
                 PlannedTSARun(
                     run_id=run_id,
@@ -1004,17 +1341,50 @@ class _PlanBuilder:
                     step_id=stage3_step.step_id,
                     timepoints=tps,
                     sequencing=seq,
+                    data_source=resolved_src,
                     genomics=gen_display,
                     orf_method=orf_label,
-                    epitope_method=epi_spec.display_name,
-                    format=epi_spec.tsamerge_format,
+                    epitope_method=eff_epi_display,
+                    format=eff_tsa_fmt,
                     file=stage3_step.outputs["tsa_output"],
                     metadata_file=stage3_step.outputs.get("metadata_file", ""),
                     cancer_type=cancer_type if orf_label.lower() == "varcode+oncoref" else "",
                     expression_source=_infer_expression_source(orf_label, cancer_type),
+                    min_gene_expression=min_gene_expr,
                     metadata=meta,
                 )
             )
+
+    def _register_precomputed_tsa(self, pre: PrecomputedTSARun) -> None:
+        meta = {**pre.metadata, "origin": "precomputed_tsa"}
+        if pre.source_kind:
+            meta["source_kind"] = pre.source_kind
+        if pre.pipeline_version:
+            meta["pipeline_version"] = pre.pipeline_version
+        self._register_run(
+            PlannedTSARun(
+                run_id=pre.run_id,
+                sample_id=self.case.sample_id,
+                step_id="",
+                timepoints=pre.timepoints,
+                sequencing=pre.sequencing,
+                data_source=pre.data_source,
+                genomics=pre.genomics,
+                orf_method=pre.orf_method,
+                epitope_method=pre.epitope_method,
+                format=pre.format,
+                file=pre.file,
+                metadata_file=pre.metadata_file,
+                cancer_type=pre.cancer_type,
+                expression_source=pre.expression_source or _infer_expression_source(pre.orf_method, pre.cancer_type),
+                min_rna_depth=pre.min_rna_depth,
+                min_rna_vaf=pre.min_rna_vaf,
+                min_gene_expression=pre.min_gene_expression,
+                include_unfiltered=pre.include_unfiltered,
+                precomputed=True,
+                metadata=meta,
+            )
+        )
 
     def build(self) -> ExecutionPlan:
         # 1. Expand matrix specifications
@@ -1029,7 +1399,6 @@ class _PlanBuilder:
                 seq_groups = tuple((s,) for s in avail) if avail else ((),)
 
             for seq in seq_groups:
-                # 1a. Native end-to-end TSA pipelines
                 for native_name in self.experiment.native_tsa_pipelines:
                     self.plan_track(
                         TrackSpec(
@@ -1055,7 +1424,6 @@ class _PlanBuilder:
                                 )
                             )
 
-                # 1b. Cross-wired Genomics x ORF x Epitope matrix
                 orfs = self.experiment.orf_methods or ("",)
                 epis = self.experiment.epitope_methods or ("",)
                 for gen_name in self.experiment.genomics:
@@ -1077,19 +1445,31 @@ class _PlanBuilder:
         for track in self.experiment.tracks:
             self.plan_track(track)
 
-        # 3. Stage-4 tsamerge finalization step
+        # 3. Import pre-materialized TSA pipeline outputs (e.g. Exacto, LENS, pVACseq, ScanNeo2, nextNEOpi)
+        if self.experiment.include_precomputed_tsa:
+            for pre in self.case.precomputed_tsa:
+                self._register_precomputed_tsa(pre)
+
+        # 4. Stage-4 tsamerge finalization step
         tsamerge_sid = ""
         if self.experiment.run_tsamerge and self.tsa_runs:
             runs_json = self.out_dir / f"{self.case.sample_id}_tsamerge_runs.json"
             built_merge = build_tsamerge_command(
                 case=self.case,
+                experiment=self.experiment,
                 runs_json_path=runs_json,
                 out_dir=self.out_dir,
-                preset=self.experiment.tsamerge_preset,
-                extra_args=self.experiment.tsamerge_extra_args,
             )
             tsamerge_sid = _slug(f"s4_tsamerge_{self.case.sample_id}")
             dep_ids = tuple(dict.fromkeys(r.step_id for r in self.tsa_runs if r.step_id))
+            merge_inputs = {"runs_json": str(runs_json)}
+            if self.case.germline_vcf:
+                merge_inputs["germline_vcf"] = self.case.germline_vcf
+            for r in self.tsa_runs:
+                if r.precomputed:
+                    merge_inputs[f"pre_{r.run_id}"] = r.file
+                else:
+                    merge_inputs[f"run_{r.run_id}"] = r.file
             self._add_step(
                 PlannedStep(
                     step_id=tsamerge_sid,
@@ -1102,12 +1482,141 @@ class _PlanBuilder:
                     depends_on=dep_ids,
                     command=built_merge.command,
                     shell_command=built_merge.shell_command,
+                    input_files=merge_inputs,
                     outputs=built_merge.outputs,
+                    required_binaries=built_merge.required_binaries,
                     resources=ResourceSpec(cpus=8, memory_gb=32, disk_gb=50),
                     repo_url="https://github.com/pirl-unc/tsamerge",
-                    notes="Stage-4 harmonization, WT subtraction, MHC rescoring, and relational provenance export.",
+                    notes="Stage-4 harmonization, WT subtraction, germline marking, MHC rescoring, and relational provenance export.",
                 )
             )
+
+        # 5. Stage-5 Immunopeptidomics MS Search & post-MS mutant verification / run attribution
+        ms_search_step: PlannedStep | None = None
+        if self.experiment.ms_search_pipeline:
+            if not tsamerge_sid:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method=self.experiment.ms_search_pipeline,
+                    reason="Stage-5 MS search requires a Stage-4 tsamerge custom proteome FASTA",
+                )
+            elif not self.case.ms_raw_files:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method=self.experiment.ms_search_pipeline,
+                    reason="Stage-5 MS search requires PatientCase.ms_raw_files (.mzML/.raw/.d)",
+                )
+            else:
+                ms_spec = get_pipeline(self.experiment.ms_search_pipeline)
+                merge_outputs = self.steps[tsamerge_sid].outputs
+                ms_sid = _slug(f"s5_{ms_spec.id}_{self.case.sample_id}")
+                built_ms = build_immunopeptidomics_command(
+                    ms_spec,
+                    step_id=ms_sid,
+                    case=self.case,
+                    custom_fasta=merge_outputs["clean_proteins_fasta"],
+                    ms_files=self.case.ms_raw_files,
+                    out_dir=self.out_dir,
+                    profile=self.experiment.profile,
+                    params=self.experiment.ms_search_params,
+                )
+                ms_inputs = {
+                    "custom_fasta": merge_outputs["clean_proteins_fasta"],
+                    **{f"ms_raw_{i}": p for i, p in enumerate(self.case.ms_raw_files, 1)},
+                }
+                ms_search_step = self._add_step(
+                    PlannedStep(
+                        step_id=ms_sid,
+                        stage="immunopeptidomics",
+                        pipeline_id=ms_spec.id,
+                        display_name=ms_spec.display_name,
+                        engine=ms_spec.engine,
+                        timepoints=self.steps[tsamerge_sid].timepoints,
+                        sequencing=self.steps[tsamerge_sid].sequencing,
+                        depends_on=(tsamerge_sid,),
+                        command=built_ms.command,
+                        shell_command=built_ms.shell_command,
+                        input_files=ms_inputs,
+                        outputs=built_ms.outputs,
+                        generated_files=built_ms.generated_files,
+                        required_binaries=built_ms.required_binaries,
+                        resources=ms_spec.resources,
+                        container_image=ms_spec.container_image,
+                        repo_url=ms_spec.repo_url,
+                        notes="Stage-5 HLA ligandome MS search against the tsamerge custom non-redundant proteome FASTA.",
+                    )
+                )
+
+        if self.experiment.run_verify_ms:
+            ms_input = (
+                ms_search_step.outputs.get("ms_peptides_tsv", "")
+                if ms_search_step is not None
+                else self.case.ms_results
+            )
+            if not tsamerge_sid:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method="tsamerge-verify-ms",
+                    reason="Stage-5 tsamerge verify-ms requires a Stage-4 tsamerge step",
+                )
+            elif not ms_input:
+                self._skip(
+                    tps=(),
+                    seq=(),
+                    genomics="",
+                    orf_method="",
+                    epitope_method="tsamerge-verify-ms",
+                    reason="run_verify_ms=True requires PatientCase.ms_results or Stage-5 ms_search_pipeline + ms_raw_files",
+                )
+            else:
+                merge_outputs = self.steps[tsamerge_sid].outputs
+                verify_sid = _slug(f"s5_verify_ms_{self.case.sample_id}")
+                built_verify = build_verify_ms_command(
+                    case=self.case,
+                    tsamerge_outputs=merge_outputs,
+                    ms_results_path=ms_input,
+                    out_dir=self.out_dir,
+                    ms_sheet="" if ms_search_step is not None else self.case.ms_sheet,
+                    exact_il=self.experiment.verify_ms_exact_il,
+                )
+                verify_deps = (
+                    (tsamerge_sid, ms_search_step.step_id)
+                    if ms_search_step is not None
+                    else (tsamerge_sid,)
+                )
+                self._add_step(
+                    PlannedStep(
+                        step_id=verify_sid,
+                        stage="immunopeptidomics",
+                        pipeline_id="tsamerge-verify-ms",
+                        display_name="tsamerge verify-ms + attribution",
+                        engine="python",
+                        timepoints=self.steps[tsamerge_sid].timepoints,
+                        sequencing=self.steps[tsamerge_sid].sequencing,
+                        depends_on=verify_deps,
+                        command=built_verify.command,
+                        shell_command=built_verify.shell_command,
+                        input_files={
+                            "candidates": merge_outputs["clean_peptides_tsv"],
+                            "runs_tsv": merge_outputs["runs_tsv"],
+                            "ms_results": ms_input,
+                        },
+                        outputs=built_verify.outputs,
+                        required_binaries=built_verify.required_binaries,
+                        resources=ResourceSpec(cpus=4, memory_gb=16, disk_gb=10),
+                        repo_url="https://github.com/pirl-unc/tsamerge",
+                        notes="Stage-5 post-MS mutant-spanning QC, WT isoform artifact filtering, and MS hit attribution back to upstream tsamerge runs.",
+                    )
+                )
 
         return ExecutionPlan(
             sample_id=self.case.sample_id,
@@ -1128,3 +1637,85 @@ def plan_experiment(
 ) -> ExecutionPlan:
     """Compile a :class:`PatientCase` and :class:`ExperimentSpec` into a deduplicated DAG :class:`ExecutionPlan`."""
     return _PlanBuilder(case, experiment, Path(out_dir)).build()
+
+
+def validate_plan_provenance(plan: ExecutionPlan, case: PatientCase | None = None) -> list[str]:
+    """Audit provenance & DAG invariants on a compiled :class:`ExecutionPlan` before execution.
+
+    Returns a list of human-readable provenance/DAG invariant violations (empty when airtight).
+    """
+    issues: list[str] = []
+    step_by_id = plan.step_map()
+
+    # 1. Acyclic DAG + valid depends_on references
+    try:
+        plan.topological_steps()
+    except ValueError as exc:
+        issues.append(str(exc))
+
+    for step in plan.steps:
+        for dep in step.depends_on:
+            if dep not in step_by_id:
+                issues.append(f"Step {step.step_id!r} depends on missing step {dep!r}")
+
+    # 2. PlannedTSARun uniqueness, ID validity, step linkage, and semantic consistency
+    seen_rids: set[str] = set()
+    seen_sources: dict[tuple[str, str, str], str] = {}
+    dna_only_orfs = {"varcode", "epytope", "varlociraptor"}
+    rna_inherent_orfs = {"isovar", "exacto", "lens", "pvacfuse", "pvacsplice", "neofuse", "snaf", "scanneo2", "ipepgen"}
+
+    for run in plan.tsa_runs:
+        if not run.run_id or any(ch in run.run_id for ch in (",", ";", "=", " ", "\t")):
+            issues.append(f"Invalid run_id {run.run_id!r} (must be non-empty and free of ',', ';', '=', whitespace)")
+        if run.run_id in seen_rids:
+            issues.append(f"Duplicate PlannedTSARun.run_id: {run.run_id!r}")
+        seen_rids.add(run.run_id)
+
+        if not run.timepoints:
+            issues.append(f"Run {run.run_id!r} has empty timepoints")
+        if not run.file or not run.format:
+            issues.append(f"Run {run.run_id!r} requires non-empty file and format")
+
+        src_key = (run.file, run.format, run.metadata_file)
+        if src_key in seen_sources:
+            issues.append(
+                f"Duplicate input file/format mapped to multiple runs: {seen_sources[src_key]!r} and {run.run_id!r} -> {run.file}"
+            )
+        else:
+            seen_sources[src_key] = run.run_id
+
+        if not run.precomputed:
+            if not run.step_id or run.step_id not in step_by_id:
+                issues.append(f"Fresh run {run.run_id!r} references missing producing step {run.step_id!r}")
+            else:
+                prod = step_by_id[run.step_id]
+                if run.file not in set(prod.outputs.values()):
+                    issues.append(
+                        f"Fresh run {run.run_id!r} file {run.file!r} is not a declared output of step {prod.step_id!r}"
+                    )
+                if prod.timepoints and run.timepoints != prod.timepoints:
+                    issues.append(
+                        f"Run {run.run_id!r} timepoints {run.timepoints} disagree with step {prod.step_id!r} {prod.timepoints}"
+                    )
+                if prod.sequencing and run.sequencing != prod.sequencing:
+                    issues.append(
+                        f"Run {run.run_id!r} sequencing {run.sequencing} disagrees with step {prod.step_id!r} {prod.sequencing}"
+                    )
+
+        # Semantic provenance sanity checks
+        if run.metadata.get("source_kind") == "truthset" and run.genomics.lower() == "precomputed":
+            issues.append(f"Truthset run {run.run_id!r} should leave genomics='' rather than bogus 'precomputed'")
+
+        orf_low = run.orf_method.strip().lower()
+        expr_low = run.expression_source.strip().lower()
+        if orf_low == "varcode+oncoref" and not run.cancer_type:
+            issues.append(f"Run {run.run_id!r} uses varcode+oncoref without cancer_type")
+        if orf_low in dna_only_orfs and expr_low == "patient_rna":
+            issues.append(f"Run {run.run_id!r} has DNA-only orf_method={run.orf_method!r} with expression_source='patient_rna'")
+        if orf_low in rna_inherent_orfs and expr_low in {"none", "dna_only"}:
+            issues.append(f"Run {run.run_id!r} has RNA-backed orf_method={run.orf_method!r} with expression_source={expr_low!r}")
+
+    if case is not None and plan.sample_id != case.sample_id:
+        issues.append(f"Plan sample_id {plan.sample_id!r} disagrees with case.sample_id {case.sample_id!r}")
+
+    return issues
