@@ -1,0 +1,77 @@
+# Decoupled COLO829 sequence-discovery vs prioritization benchmark (Issue #7)
+# Stage 2/3 emits unfiltered 15-aa-flank fragments -> Stage 4a calibrates empirical RNA reads/TPM
+# and OncoRef quantiles -> Stage 4b runs two-tier checkpointed mhctools sweep -> Stage 4c selects
+# fixed-budget vaccine panels via submodular coverage greedy selection.
+name: colo829_decoupled_benchmark
+profile: local
+mhc_predictor: mhcflurry
+include_precomputed_tsa: true
+run_tsamerge: true
+
+benchmark:
+  mode: decoupled
+
+topiary:
+  output_mode: fragments
+
+tsamerge:
+  preset: mutant-only
+  wt_action: filter
+  il_indistinguishable: true
+  germline_action: mark
+  score_mhcflurry: true
+  score_netmhcpan: false
+  selection_mode: union
+  keep_all_peptides: true
+  flank_length: 15
+  pdf_report: true
+  strict_provenance: true
+
+prioritization:
+  preset: practical_100pct
+  rna_gate: patient_alt_tpm_025
+  min_alt_tpm: 0.25
+  min_gene_tpm: 0.0
+  oncoref_quantile: p80
+  oncoref_min_tpm: 2.0
+  tier_b_screen_pct: 3.0
+  heavy_screen_pct: 1.0
+  include_immunogenicity_tier: false
+  min_cleavage_c_flank: 3
+
+selection:
+  strategy: submodular_coverage
+  budgets: [20, 50, 100]
+  max_per_mutation: 2
+  nonsnv_quota: 0.25
+
+tracks:
+  - run_id: smaht_ilmn_varcode_fragments_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset
+    genomics: ""
+    orf_method: varcode
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false
+
+  - run_id: smaht_ilmn_isovar_fragments_t0
+    timepoints: [T0]
+    sequencing: [ILMN]
+    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
+    genomics: ""
+    orf_method: isovar
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false
+
+  - run_id: smaht_pacbio_isovar_fragments_t0
+    timepoints: [T0]
+    sequencing: [PacBio]
+    data_source: SMaHT_DAC_truthset+SMaHT_UW_Kinnex
+    genomics: SMaHT-DAC
+    orf_method: isovar
+    epitope_method: topiary
+    params:
+      use_germline_vcf: false

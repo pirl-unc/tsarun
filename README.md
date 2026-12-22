@@ -45,6 +45,11 @@ flowchart LR
    - Emits shared `configs/gcp_batch.nextflow.config` (`google-batch`) for `nf-core/*`, `Nexus`, `LENS/RAFT` (via `.raft.cfg` + `.nextflow.config`), and `nextNEOpi`, and `configs/cromwell_gcp_batch.conf` (`GCPBATCH`) for WDL pipelines (`immunoNX`, `gatk4-mutect2-wdl`, `hifi-somatic-wdl`).
    - Distinguishes **controller-dispatched** steps (`Magnetar`/`OpenVax`, Nextflow `google-batch`/`slurm`, Cromwell `GCPBATCH`, Snakemake `googlebatch`) from **worker-dispatched** steps (`Topiary`, `Isovar`, `Vaxrank`, `Exacto`, `pVACtools`, `SMaHT-DAC` CWL, `tsamerge`) in `runplz_app.py` so cloud-native engines are never double-wrapped inside containers.
    - Wraps cross-stage handoffs with auditable GCS (`gs://`) input localization (including `.bai`/`.crai`/`.tbi`/`.fai` index sidecars) and curated output publication to `results_bucket`.
+6. **Decoupled Prioritization Sweeps, Harmonized RNA/OncoRef Gating & Greedy Panel Selection:**
+   - Supports `benchmark.mode: decoupled` in `ExperimentSpec` (preserving unfiltered candidate unions with 15-aa protein flanks without baking RNA filters into upstream `tsamerge_runs.json`).
+   - `tsarun rna-harmonize`: calibrates empirical `median(locus_depth / gene_TPM)` across PCR-deduplicated libraries, computes multi-platform `alt_TPM` (rescuing subclonal and long-read/Exacto/fusion targets), attaches `oncoref` cohort quantiles (`p50`/`p60`/`p80`/`p90`), and extends `n_flank`/`c_flank` to 15 aa.
+   - `tsarun prioritize`: two-tier per-predictor checkpointed `mhctools` scoring with empirical length/allele guards, flank-safe cleavage handling (`len(c_flank) < 3` → `NaN`/neutral), strict separation of physical HLA-I presentation from opt-in Stage-2 immunogenicity, and Part 1/Part 2 sweep reports.
+   - `tsarun select`: deterministic fixed-budget panel selection across `global_topk`, `mut_cap`, `allele_round_robin`, `class_stratified`, and `submodular_coverage` (default) with diversity scorecards.
 
 ## Quickstart
 
@@ -102,9 +107,15 @@ tsarun run \
   --site examples/sites/gcp.yaml \
   --backend runplz \
   -o ./out_colo829_gcp
-```
-
-See [docs/pipeline_catalog.md](docs/pipeline_catalog.md) for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
+# Decoupled sequence-vs-prioritization sweep & greedy panel selection:
+tsarun plan \
+  --case examples/colo829/case_colo829_local.yaml \
+  --experiment examples/colo829/experiment_colo829_decoupled.yaml \
+  -o ./out_colo829_decoupled
+tsarun rna-harmonize --candidates clean_peptides.tsv --proteins clean_proteins.tsv --cancer-type SKCM -o ./out_rna
+tsarun prioritize --candidates ./out_rna/COLO829_rna_harmonized.tsv --alleles HLA-A*01:01,HLA-B*08:01 --preset practical_100pct -o ./out_prio
+tsarun select --candidates ./out_prio/COLO829_prioritized.tsv --strategy submodular_coverage --budgets 20,50,100 -o ./out_panels
+``` for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
 
 ## Development
 

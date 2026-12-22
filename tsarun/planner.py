@@ -17,7 +17,10 @@ from .builders import (
     build_immunopeptidomics_command,
     build_merge_bam_step,
     build_merge_vcf_step,
+    build_prioritize_command,
+    build_rna_harmonize_command,
     build_sanitize_lens_prep_step,
+    build_select_command,
     build_stage1_command,
     build_stage2_orf_command,
     build_stage3_epitope_command,
@@ -1475,6 +1478,9 @@ class _PlanBuilder:
                         min_gene_expr = float(raw_mge)
                 elif orf_label.lower() == "varcode+oncoref":
                     min_gene_expr = 1.0
+            if self.experiment.benchmark_mode == "decoupled" and min_gene_expr is not None:
+                meta["deferred_min_gene_expression"] = str(min_gene_expr)
+                min_gene_expr = None
             self._register_run(
                 PlannedTSARun(
                     run_id=run_id,
@@ -1502,6 +1508,22 @@ class _PlanBuilder:
             meta["source_kind"] = pre.source_kind
         if pre.pipeline_version:
             meta["pipeline_version"] = pre.pipeline_version
+        min_rna_depth = pre.min_rna_depth
+        min_rna_vaf = pre.min_rna_vaf
+        min_gene_expression = pre.min_gene_expression
+        include_unfiltered = pre.include_unfiltered
+        if self.experiment.benchmark_mode == "decoupled":
+            if min_rna_depth is not None:
+                meta["deferred_min_rna_depth"] = str(min_rna_depth)
+                min_rna_depth = None
+            if min_rna_vaf is not None:
+                meta["deferred_min_rna_vaf"] = str(min_rna_vaf)
+                min_rna_vaf = None
+            if min_gene_expression is not None:
+                meta["deferred_min_gene_expression"] = str(min_gene_expression)
+                min_gene_expression = None
+            if include_unfiltered is None:
+                include_unfiltered = True
         self._register_run(
             PlannedTSARun(
                 run_id=pre.run_id,
@@ -1518,10 +1540,10 @@ class _PlanBuilder:
                 metadata_file=pre.metadata_file,
                 cancer_type=pre.cancer_type,
                 expression_source=pre.expression_source or _infer_expression_source(pre.orf_method, pre.cancer_type),
-                min_rna_depth=pre.min_rna_depth,
-                min_rna_vaf=pre.min_rna_vaf,
-                min_gene_expression=pre.min_gene_expression,
-                include_unfiltered=pre.include_unfiltered,
+                min_rna_depth=min_rna_depth,
+                min_rna_vaf=min_rna_vaf,
+                min_gene_expression=min_gene_expression,
+                include_unfiltered=include_unfiltered,
                 precomputed=True,
                 metadata=meta,
             )
@@ -1631,6 +1653,115 @@ class _PlanBuilder:
                     repo_url="https://github.com/pirl-unc/tsamerge",
                     notes="Stage-4 harmonization, WT subtraction, germline marking, MHC rescoring, and relational provenance export.",
                     env=built_merge.env,
+                )
+            )
+
+        # 4a/4b/4c. Decoupled RNA harmonization, multi-predictor prioritization sweep, and greedy panel selection
+        rna_step: PlannedStep | None = None
+        prio_step: PlannedStep | None = None
+        if tsamerge_sid and (self.experiment.benchmark_mode == "decoupled" or self.experiment.prioritization is not None):
+            merge_outs = self.steps[tsamerge_sid].outputs
+            rna_sid = _slug(f"s4a_rna_harmonize_{self.case.sample_id}")
+            built_rna = build_rna_harmonize_command(
+                case=self.case,
+                candidates_tsv=merge_outs["clean_peptides_tsv"],
+                proteins_tsv=merge_outs["clean_proteins_tsv"],
+                out_dir=self.out_dir,
+                flank_length=self.experiment.tsamerge_flank_length,
+                prioritization=self.experiment.prioritization,
+                site=self.site,
+            )
+            rna_step = self._add_step(
+                PlannedStep(
+                    step_id=rna_sid,
+                    stage="prioritize",
+                    pipeline_id="tsarun-rna-harmonize",
+                    display_name="tsarun rna-harmonize",
+                    engine="python",
+                    timepoints=self.steps[tsamerge_sid].timepoints,
+                    sequencing=self.steps[tsamerge_sid].sequencing,
+                    depends_on=(tsamerge_sid,),
+                    command=built_rna.command,
+                    shell_command=built_rna.shell_command,
+                    input_files={
+                        "candidates_tsv": merge_outs["clean_peptides_tsv"],
+                        "proteins_tsv": merge_outs["clean_proteins_tsv"],
+                    },
+                    outputs=built_rna.outputs,
+                    required_binaries=built_rna.required_binaries,
+                    resources=ResourceSpec(cpus=2, memory_gb=8, disk_gb=10),
+                    notes="Stage-4a empirical RNA locus calibration (reads/TPM), alt_TPM/OncoRef annotation, and 15-aa flank extension.",
+                )
+            )
+
+        if tsamerge_sid and self.experiment.prioritization is not None:
+            prio_in_tsv = (
+                rna_step.outputs["rna_harmonized_tsv"]
+                if rna_step is not None
+                else self.steps[tsamerge_sid].outputs["clean_peptides_tsv"]
+            )
+            prio_dep = rna_step.step_id if rna_step is not None else tsamerge_sid
+            prio_sid = _slug(f"s4b_prioritize_{self.case.sample_id}")
+            built_prio = build_prioritize_command(
+                case=self.case,
+                candidates_tsv=prio_in_tsv,
+                prioritization=self.experiment.prioritization,
+                out_dir=self.out_dir,
+                site=self.site,
+            )
+            prio_step = self._add_step(
+                PlannedStep(
+                    step_id=prio_sid,
+                    stage="prioritize",
+                    pipeline_id="tsarun-prioritize",
+                    display_name="tsarun prioritize",
+                    engine="python",
+                    timepoints=self.steps[tsamerge_sid].timepoints,
+                    sequencing=self.steps[tsamerge_sid].sequencing,
+                    depends_on=(prio_dep,),
+                    command=built_prio.command,
+                    shell_command=built_prio.shell_command,
+                    input_files={"candidates_tsv": prio_in_tsv},
+                    outputs=built_prio.outputs,
+                    required_binaries=built_prio.required_binaries,
+                    resources=ResourceSpec(cpus=8, memory_gb=32, disk_gb=30),
+                    notes="Stage-4b two-tier checkpointed mhctools scoring and decoupled prioritization sweep.",
+                )
+            )
+
+        if self.experiment.selection is not None and (prio_step is not None or tsamerge_sid):
+            sel_src_step = prio_step if prio_step is not None else self.steps[tsamerge_sid]
+            sel_in_tsv = (
+                prio_step.outputs["prioritized_tsv"]
+                if prio_step is not None
+                else self.steps[tsamerge_sid].outputs["clean_peptides_tsv"]
+            )
+            sel_sid = _slug(f"s4c_select_{self.case.sample_id}")
+            built_sel = build_select_command(
+                case=self.case,
+                candidates_tsv=sel_in_tsv,
+                selection=self.experiment.selection,
+                out_dir=self.out_dir,
+                ms_truth_file=self.experiment.prioritization.ms_truth_file if self.experiment.prioritization else "",
+                site=self.site,
+            )
+            self._add_step(
+                PlannedStep(
+                    step_id=sel_sid,
+                    stage="select",
+                    pipeline_id="tsarun-select",
+                    display_name=f"tsarun select ({self.experiment.selection.strategy})",
+                    engine="python",
+                    timepoints=sel_src_step.timepoints,
+                    sequencing=sel_src_step.sequencing,
+                    depends_on=(sel_src_step.step_id,),
+                    command=built_sel.command,
+                    shell_command=built_sel.shell_command,
+                    input_files={"candidates_tsv": sel_in_tsv},
+                    outputs=built_sel.outputs,
+                    required_binaries=built_sel.required_binaries,
+                    resources=ResourceSpec(cpus=2, memory_gb=8, disk_gb=5),
+                    notes="Stage-4c deterministic greedy vaccine panel selection and diversity scorecard export.",
                 )
             )
 

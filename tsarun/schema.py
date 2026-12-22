@@ -22,6 +22,7 @@ _NAT_SORT_RE = re.compile(r"(\d+)")
 VALID_SOURCE_KINDS: frozenset[str] = frozenset(
     {"raw_reads", "aligned_reads", "truthset", "vendor_calls", "pipeline_output"}
 )
+VALID_BENCHMARK_MODES: tuple[str, ...] = ("standard", "decoupled")
 
 _DATA_SOURCE_ALIASES: dict[str, str] = {
     "smaht": "SMaHT_DAC",
@@ -1157,10 +1158,184 @@ class TrackSpec:
 
 
 @dataclass(frozen=True)
+class PrioritizationSpec:
+    """Declarative Stage-4b decoupled prioritization sweep & RNA gating settings."""
+
+    preset: str = "practical_100pct"  # practical_100pct, gated_multi_el_rna, custom
+    rna_gate: str = "patient_alt_tpm_025"
+    min_alt_tpm: float = 0.25
+    min_gene_tpm: float = 0.0
+    oncoref_quantile: str = "p80"
+    oncoref_min_tpm: float = 2.0
+    tier_a_predictors: tuple[str, ...] = (
+        "mhcflurry_noflank",
+        "mhcflurry_flank",
+        "mhcflurry_wt",
+        "netmhcpan42_el",
+        "netmhcpan42_ba",
+        "mixmhcpred",
+        "pepsickle",
+        "cavaco_halflife",
+    )
+    tier_b_predictors: tuple[str, ...] = (
+        "netmhcpan41",
+        "netmhc4",
+        "netmhcstabpan",
+        "mhcprime",
+        "netcleave_i",
+        "deeptap",
+        "netmhcpan42_wt",
+    )
+    tier_b_screen_pct: float = 3.0
+    heavy_predictors: tuple[str, ...] = ()
+    heavy_screen_pct: float = 1.0
+    include_immunogenicity_tier: bool = False
+    min_cleavage_c_flank: int = 3
+    cache_dir: str = ""
+    ms_truth_file: str = ""
+    flagstat_file: str = ""
+    gene_tpm_tsv: str = ""
+    oncoref_tsv: str = ""
+
+    def __post_init__(self) -> None:
+        preset = str(self.preset or "practical_100pct").strip().lower()
+        if preset not in {"practical_100pct", "gated_multi_el_rna", "custom"}:
+            raise ValueError(
+                f"Unsupported prioritization preset {self.preset!r}; expected 'practical_100pct', 'gated_multi_el_rna', or 'custom'"
+            )
+        object.__setattr__(self, "preset", preset)
+
+        gate = str(self.rna_gate or "patient_alt_tpm_025").strip().lower()
+        valid_gates = {"none", "patient_alt_tpm_025", "patient_any_alt_gt1", "patient_gene_tpm_5", "oncoref_p80_2"}
+        if gate not in valid_gates:
+            raise ValueError(f"Unsupported rna_gate {self.rna_gate!r}; expected one of {sorted(valid_gates)}")
+        object.__setattr__(self, "rna_gate", gate)
+
+        oq = str(self.oncoref_quantile or "p80").strip().lower()
+        if oq not in {"p50", "p60", "p80", "p90"}:
+            raise ValueError(f"Unsupported oncoref_quantile {self.oncoref_quantile!r}; expected p50/p60/p80/p90")
+        object.__setattr__(self, "oncoref_quantile", oq)
+
+        if self.min_alt_tpm < 0 or self.min_gene_tpm < 0 or self.oncoref_min_tpm < 0:
+            raise ValueError("RNA TPM cutoffs must be non-negative")
+        if self.tier_b_screen_pct <= 0 or self.heavy_screen_pct <= 0:
+            raise ValueError("tier_b_screen_pct and heavy_screen_pct must be > 0")
+        if self.min_cleavage_c_flank < 0:
+            raise ValueError("min_cleavage_c_flank must be >= 0")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrioritizationSpec:
+        default_a = cls.tier_a_predictors
+        default_b = cls.tier_b_predictors
+        return cls(
+            preset=str(data.get("preset") or "practical_100pct"),
+            rna_gate=str(data.get("rna_gate") or "patient_alt_tpm_025"),
+            min_alt_tpm=float(data.get("min_alt_tpm", 0.25)),
+            min_gene_tpm=float(data.get("min_gene_tpm", 0.0)),
+            oncoref_quantile=str(data.get("oncoref_quantile") or "p80"),
+            oncoref_min_tpm=float(data.get("oncoref_min_tpm", 2.0)),
+            tier_a_predictors=_str_tuple(data.get("tier_a_predictors")) or default_a,
+            tier_b_predictors=(
+                _str_tuple(data.get("tier_b_predictors"))
+                if "tier_b_predictors" in data
+                else default_b
+            ),
+            tier_b_screen_pct=float(data.get("tier_b_screen_pct", 3.0)),
+            heavy_predictors=_str_tuple(data.get("heavy_predictors")),
+            heavy_screen_pct=float(data.get("heavy_screen_pct", 1.0)),
+            include_immunogenicity_tier=bool(data.get("include_immunogenicity_tier", False)),
+            min_cleavage_c_flank=int(data.get("min_cleavage_c_flank", 3)),
+            cache_dir=str(data.get("cache_dir") or ""),
+            ms_truth_file=str(data.get("ms_truth_file") or ""),
+            flagstat_file=str(data.get("flagstat_file") or ""),
+            gene_tpm_tsv=str(data.get("gene_tpm_tsv") or ""),
+            oncoref_tsv=str(data.get("oncoref_tsv") or ""),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "preset": self.preset,
+            "rna_gate": self.rna_gate,
+            "min_alt_tpm": self.min_alt_tpm,
+            "min_gene_tpm": self.min_gene_tpm,
+            "oncoref_quantile": self.oncoref_quantile,
+            "oncoref_min_tpm": self.oncoref_min_tpm,
+            "tier_a_predictors": list(self.tier_a_predictors),
+            "tier_b_predictors": list(self.tier_b_predictors),
+            "tier_b_screen_pct": self.tier_b_screen_pct,
+            "heavy_predictors": list(self.heavy_predictors),
+            "heavy_screen_pct": self.heavy_screen_pct,
+            "include_immunogenicity_tier": self.include_immunogenicity_tier,
+            "min_cleavage_c_flank": self.min_cleavage_c_flank,
+        }
+        for k in ("cache_dir", "ms_truth_file", "flagstat_file", "gene_tpm_tsv", "oncoref_tsv"):
+            val = getattr(self, k)
+            if val:
+                out[k] = val
+        return out
+
+
+@dataclass(frozen=True)
+class SelectionSpec:
+    """Declarative Stage-4c greedy panel selection configuration."""
+
+    strategy: str = "submodular_coverage"
+    budgets: tuple[int, ...] = (50,)
+    max_per_mutation: int = 2
+    nonsnv_quota: float = 0.25
+    allele_balance_weight: float = 0.35
+    nonsnv_boost: float = 0.15
+    mutation_decay: float = 0.5
+    score_column: str = "priority_score"
+
+    def __post_init__(self) -> None:
+        strat = str(self.strategy or "submodular_coverage").strip().lower()
+        valid = {"global_topk", "mut_cap", "allele_round_robin", "class_stratified", "submodular_coverage"}
+        if strat not in valid:
+            raise ValueError(f"Unsupported selection strategy {self.strategy!r}; expected one of {sorted(valid)}")
+        object.__setattr__(self, "strategy", strat)
+        if not self.budgets or any(b < 1 for b in self.budgets):
+            raise ValueError(f"SelectionSpec.budgets must contain positive integers, got {self.budgets!r}")
+        if self.max_per_mutation < 1:
+            raise ValueError(f"max_per_mutation must be >= 1, got {self.max_per_mutation}")
+        if not (0.0 <= self.nonsnv_quota <= 1.0):
+            raise ValueError(f"nonsnv_quota must be in [0, 1], got {self.nonsnv_quota}")
+        if not (0.0 < self.mutation_decay <= 1.0):
+            raise ValueError(f"mutation_decay must be in (0, 1], got {self.mutation_decay}")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SelectionSpec:
+        raw_budgets = data.get("budgets") or data.get("budget") or (50,)
+        return cls(
+            strategy=str(data.get("strategy") or "submodular_coverage"),
+            budgets=_int_tuple(raw_budgets) or (50,),
+            max_per_mutation=int(data.get("max_per_mutation", 2)),
+            nonsnv_quota=float(data.get("nonsnv_quota", 0.25)),
+            allele_balance_weight=float(data.get("allele_balance_weight", 0.35)),
+            nonsnv_boost=float(data.get("nonsnv_boost", 0.15)),
+            mutation_decay=float(data.get("mutation_decay", 0.5)),
+            score_column=str(data.get("score_column") or "priority_score"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "budgets": list(self.budgets),
+            "max_per_mutation": self.max_per_mutation,
+            "nonsnv_quota": self.nonsnv_quota,
+            "allele_balance_weight": self.allele_balance_weight,
+            "nonsnv_boost": self.nonsnv_boost,
+            "mutation_decay": self.mutation_decay,
+            "score_column": self.score_column,
+        }
+
+
+@dataclass(frozen=True)
 class ExperimentSpec:
     """Declarative multi-pipeline experiment plan (matrix expansion, explicit tracks, budget & schedule controls)."""
 
     name: str = "default"
+    benchmark_mode: str = "standard"  # standard, decoupled
     timepoint_groups: tuple[tuple[str, ...], ...] = ()
     sequencing_groups: tuple[tuple[str, ...], ...] = ()
     genomics: tuple[str, ...] = ()
@@ -1187,15 +1362,25 @@ class ExperimentSpec:
     tsamerge_score_netmhcpan: bool = False
     tsamerge_selection_mode: str = "union"
     tsamerge_keep_all_peptides: bool = False
+    tsamerge_flank_length: int = 5
     tsamerge_pdf_report: bool = True
     tsamerge_strict_provenance: bool = False
     tsamerge_extra_args: tuple[str, ...] = ()
+    prioritization: PrioritizationSpec | None = None
+    selection: SelectionSpec | None = None
     ms_search_pipeline: str = ""
     ms_search_params: dict[str, Any] = field(default_factory=dict)
     run_verify_ms: bool = False
     verify_ms_exact_il: bool = False
 
     def __post_init__(self) -> None:
+        bmode = (self.benchmark_mode or "standard").strip().lower()
+        if bmode not in VALID_BENCHMARK_MODES:
+            raise ValueError(
+                f"Unsupported benchmark_mode {self.benchmark_mode!r}; expected one of {VALID_BENCHMARK_MODES}"
+            )
+        object.__setattr__(self, "benchmark_mode", bmode)
+
         mode = (self.topiary_output_mode or "fragments").strip().lower()
         if mode not in {"fragments", "fragments_only", "predictions"}:
             raise ValueError(
@@ -1203,6 +1388,9 @@ class ExperimentSpec:
                 "expected 'fragments', 'fragments_only', or 'predictions'"
             )
         object.__setattr__(self, "topiary_output_mode", mode)
+
+        if self.tsamerge_flank_length < 0:
+            raise ValueError(f"tsamerge_flank_length must be >= 0, got {self.tsamerge_flank_length}")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExperimentSpec:
@@ -1216,6 +1404,11 @@ class ExperimentSpec:
                     out.append(normed)
             return tuple(out)
 
+        raw_bench = data.get("benchmark")
+        bench_cfg: Mapping[str, Any] = raw_bench if isinstance(raw_bench, Mapping) else {}
+        bench_mode = str(bench_cfg.get("mode") or data.get("benchmark_mode") or "standard").strip().lower()
+        is_decoupled = bench_mode == "decoupled"
+
         raw_matrix = data.get("matrix")
         matrix: Mapping[str, Any] = raw_matrix if isinstance(raw_matrix, Mapping) else data
         raw_tracks = data.get("tracks") or ()
@@ -1228,9 +1421,16 @@ class ExperimentSpec:
         raw_immuno = data.get("immunopeptidomics")
         immuno_cfg: Mapping[str, Any] = raw_immuno if isinstance(raw_immuno, Mapping) else data
         raw_ms_params = immuno_cfg.get("params") or data.get("ms_search_params")
+        raw_prio = data.get("prioritization")
+        raw_sel = data.get("selection")
+
+        default_keep_all = is_decoupled
+        default_flank_len = 15 if is_decoupled else 5
+        raw_flank = merge_cfg.get("flank_length", data.get("tsamerge_flank_length", default_flank_len))
 
         return cls(
             name=str(data.get("name") or "default"),
+            benchmark_mode=bench_mode,
             timepoint_groups=_groups(matrix.get("timepoint_groups") or matrix.get("timepoints"), normalize_timepoints),
             sequencing_groups=_groups(matrix.get("sequencing_groups") or matrix.get("sequencing"), normalize_sequencing),
             genomics=_str_tuple(matrix.get("genomics")),
@@ -1271,13 +1471,16 @@ class ExperimentSpec:
                 merge_cfg.get("selection_mode") or data.get("tsamerge_selection_mode") or "union"
             ),
             tsamerge_keep_all_peptides=bool(
-                merge_cfg.get("keep_all_peptides", data.get("tsamerge_keep_all_peptides", False))
+                merge_cfg.get("keep_all_peptides", data.get("tsamerge_keep_all_peptides", default_keep_all))
             ),
+            tsamerge_flank_length=int(raw_flank),
             tsamerge_pdf_report=bool(merge_cfg.get("pdf_report", data.get("tsamerge_pdf_report", True))),
             tsamerge_strict_provenance=bool(
                 merge_cfg.get("strict_provenance", data.get("tsamerge_strict_provenance", False))
             ),
             tsamerge_extra_args=_str_tuple(merge_cfg.get("extra_args") or data.get("tsamerge_extra_args")),
+            prioritization=PrioritizationSpec.from_dict(raw_prio) if isinstance(raw_prio, Mapping) else None,
+            selection=SelectionSpec.from_dict(raw_sel) if isinstance(raw_sel, Mapping) else None,
             ms_search_pipeline=str(
                 immuno_cfg.get("ms_search_pipeline") or data.get("ms_search_pipeline") or ""
             ),
