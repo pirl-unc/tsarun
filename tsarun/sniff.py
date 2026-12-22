@@ -122,8 +122,77 @@ _ONT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:ont|nanopore|promethion|minion|drna|dorado|guppy|clairs|map[-_]ont)(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
+_PACBIO_READ_ID_RE = re.compile(
+    r"^m\d{4,}_[0-9]{6}_[0-9]{6}(?:_s\d+)?/\d+/(?:ccs|\d+_\d+)$",
+    re.IGNORECASE,
+)
+_ONT_READ_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[^0-9a-f])",
+    re.IGNORECASE,
+)
+_ILMN_READ_ID_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_-]*:\d+:[A-Za-z0-9-]+:\d+:\d+:\d+:\d+(?:$|[/\s])"
+)
+_KNOWN_PACBIO_SRA_PREFIXES: frozenset[str] = frozenset({"SRR40571719", "SRR28000130"})
 _CWL_PG_RE = re.compile(r"/var/lib/cwl|\bcwltool\b|\btibanna\b|\btoil-cwl-runner\b", re.IGNORECASE)
 _BGZF_EOF_BLOCK = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
+def _classify_read_id(read_id: str) -> str:
+    """Classify one sequencing read ID as ``PacBio``, ``ONT``, ``ILMN``, or ``""``."""
+    rid = read_id.strip()
+    if not rid:
+        return ""
+    if _PACBIO_READ_ID_RE.match(rid) or rid.lower().endswith("/ccs"):
+        return "PacBio"
+    if rid.split(".", 1)[0].upper() in _KNOWN_PACBIO_SRA_PREFIXES:
+        return "PacBio"
+    if _ONT_READ_ID_RE.match(rid):
+        return "ONT"
+    if _ILMN_READ_ID_RE.match(rid):
+        return "ILMN"
+    return ""
+
+
+def _sniff_exacto_read_ids(path: Path, max_rows: int = 50) -> tuple[tuple[str, ...], list[str]]:
+    """Infer DNA/RNA sequencing platforms directly from Exacto TSV read-name columns."""
+    csv.field_size_limit(min(2**31 - 1, 50_000_000))
+    techs: list[str] = []
+    evidence: list[str] = []
+    dna_seen: dict[str, str] = {}
+    rna_seen: dict[str, str] = {}
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter="\t")
+            fields = {c.lower(): c for c in (reader.fieldnames or [])}
+            dna_col = fields.get("dna_variant_read_names", "")
+            rna_col = fields.get("assembled_transcript_read_names", "")
+            if not dna_col and not rna_col:
+                return (), []
+            for idx, row in enumerate(reader):
+                if idx >= max_rows:
+                    break
+                if dna_col and row.get(dna_col):
+                    for tok in row[dna_col].split(";")[:25]:
+                        t = _classify_read_id(tok)
+                        if t and t not in dna_seen:
+                            dna_seen[t] = tok.strip()
+                if rna_col and row.get(rna_col):
+                    for tok in row[rna_col].split(";")[:25]:
+                        t = _classify_read_id(tok)
+                        if t and t not in rna_seen:
+                            rna_seen[t] = tok.strip()
+    except (OSError, csv.Error):
+        return (), []
+
+    for tech, sample_id in sorted(dna_seen.items()):
+        techs.append(tech)
+        evidence.append(f"dna_variant_read_names -> {tech} ({sample_id[:48]})")
+    for tech, sample_id in sorted(rna_seen.items()):
+        techs.append(tech)
+        evidence.append(f"assembled_transcript_read_names -> {tech} ({sample_id[:48]})")
+    return normalize_sequencing(techs), evidence
 
 
 def _infer_sequencing_from_text(text: str) -> tuple[str, ...]:
@@ -359,7 +428,7 @@ class SniffReport:
             lines.append(
                 f"| `{a.pipeline_id}` | {a.pipeline_version or '-'} | `{a.version_confidence}` "
                 f"| {a.engine_version or '-'} | {role_fmt} | {a.sample_id or '-'} "
-                f"| {'+'.join(a.sequencing) or '-'} | `{Path(a.path).name}` |"
+                f"| {'+'.join(a.sequencing) or '?'} | `{Path(a.path).name}` |"
             )
         if self.sanity_warnings:
             lines.extend(["", "## Provenance Sanity Warnings"])
@@ -917,7 +986,7 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             artifact_role="tsa_output",
             tsamerge_format="lens_report",
             sample_id=sample,
-            sequencing=seq or ("ILMN",),
+            sequencing=seq,
             data_source=data_src,
             genomics="immunoNX",
             orf_method="LENS",
@@ -935,6 +1004,10 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
     } <= col_low:
         has_dna_col = "has_somatic_dna_variant" in col_low
         ev = ["Exacto proteoform TSV (proteoform_id, is_mutant_proteoform, mutant_amino_acid_segments)"]
+        read_seq, read_ev = _sniff_exacto_read_ids(path)
+        if read_ev:
+            ev.extend(read_ev)
+        eff_seq = read_seq or seq
         return SniffedArtifact(
             path=str(path),
             pipeline_id="exacto",
@@ -942,7 +1015,7 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             artifact_role="tsa_output",
             tsamerge_format="exacto_tsv",
             sample_id=sample,
-            sequencing=seq,
+            sequencing=eff_seq,
             data_source=data_src,
             orf_method="Exacto",
             epitope_method="tsamerge",
@@ -1077,7 +1150,7 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             artifact_role="tsa_output",
             tsamerge_format="oncoanalyser",
             sample_id=first_row.get("SampleId") or sample,
-            sequencing=seq or ("ILMN",),
+            sequencing=seq,
             data_source=data_src,
             genomics="oncoanalyser",
             orf_method="hmftools-NEO",
@@ -1095,7 +1168,7 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             artifact_role="tsa_output",
             tsamerge_format="snaf",
             sample_id=sample,
-            sequencing=seq or ("ILMN",),
+            sequencing=seq,
             data_source=data_src,
             orf_method="SNAF",
             epitope_method="SNAF",
@@ -1129,7 +1202,7 @@ def _sniff_tabular_or_fasta_file(path: Path) -> SniffedArtifact | None:
             artifact_role="tsa_output",
             tsamerge_format="nextneopi",
             sample_id=sample,
-            sequencing=seq or ("ILMN",),
+            sequencing=seq,
             data_source=data_src,
             orf_method="NeoFuse",
             epitope_method="NeoFuse",
@@ -1241,7 +1314,7 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                             tsamerge_format="nfcore_epitopeprediction",
                             metadata_file=str(fa_cand) if fa_cand.is_file() else "",
                             sample_id=samp,
-                            sequencing=("ILMN",),
+                            sequencing=_infer_sequencing_from_text(tsv.name),
                             orf_method="epytope",
                             epitope_method="nf-core/epitopeprediction",
                             pipeline_version=p_ver,
@@ -1289,6 +1362,7 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
         eng_ver = ""
         rev = ""
         tools = {}
+        nnp_seq: tuple[str, ...] = ()
         if doc_report.is_file():
             txt = doc_report.read_text(encoding="utf-8", errors="replace")[:8192]
             m_ver = re.search(r"Pipeline Version:\s*([0-9A-Za-z._-]+)", txt)
@@ -1300,6 +1374,14 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                 if m2:
                     p_ver = m2.group(1)
                     ev.append(f"Documentation/pipeline_report.txt: nextNEOpi v{p_ver}")
+            m_rlen = re.search(r"Read length:\s*(\d+)", txt)
+            m_kit = re.search(r"Exome capture kit:\s*([^\n]+)", txt)
+            if (m_rlen and int(m_rlen.group(1)) <= 300) or m_kit:
+                nnp_seq = ("ILMN",)
+                if m_rlen:
+                    ev.append(f"Documentation/pipeline_report.txt: Read length={m_rlen.group(1)} -> ILMN")
+                if m_kit:
+                    ev.append(f"Documentation/pipeline_report.txt: Exome capture kit={m_kit.group(1).strip()}")
         nf_log = dirpath / "logs" / ".nextflow.log"
         if not nf_log.is_file():
             nf_log = dirpath / ".nextflow.log"
@@ -1325,7 +1407,7 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                 artifact_role="tsa_output",
                 tsamerge_format="nextneopi",
                 sample_id=sample,
-                sequencing=("ILMN",),
+                sequencing=nnp_seq,
                 genomics="nextNEOpi",
                 orf_method="pVACseq",
                 epitope_method="nextNEOpi",
@@ -1368,7 +1450,7 @@ def _sniff_pipeline_directory(dirpath: Path) -> list[SniffedArtifact] | None:
                         artifact_role="tsa_output",
                         tsamerge_format="scanneo2",
                         sample_id=sample,
-                        sequencing=_infer_sequencing_from_text(dirpath.name) or ("ILMN",),
+                        sequencing=_infer_sequencing_from_text(dirpath.name),
                         orf_method="ScanNeo2",
                         epitope_method="ScanNeo2",
                         engine_version=eng_ver,
@@ -1566,16 +1648,17 @@ def _run_sniff_sanity_checks(
                     )
                 )
 
-        # Filename vs content sequencing conflict on BAMs
-        if a.artifact_role in {"tumor_rna_bam", "tumor_dna_bam"} and a.sequencing:
+        # Filename vs content sequencing conflict on BAMs and Exacto read-ID TSVs
+        if (a.artifact_role in {"tumor_rna_bam", "tumor_dna_bam"} or a.pipeline_id == "exacto") and a.sequencing:
             name_seq = _infer_sequencing_from_text(p.name)
             if name_seq and set(name_seq) != set(a.sequencing) and not set(name_seq).issubset(set(a.sequencing)):
+                src_desc = "Exacto read-ID columns" if a.pipeline_id == "exacto" else "BAM @PG header"
                 warnings.append(
                     SanityWarning(
                         code="SEQUENCING_CONFLICT",
                         severity="warning",
                         path=a.path,
-                        message=f"Filename implies {'+'.join(name_seq)} while BAM @PG header indicates {'+'.join(a.sequencing)}",
+                        message=f"Filename implies {'+'.join(name_seq)} while {src_desc} indicate {'+'.join(a.sequencing)}",
                     )
                 )
 

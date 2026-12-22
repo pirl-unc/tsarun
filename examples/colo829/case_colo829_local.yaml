@@ -77,11 +77,11 @@ timepoints:
 
 # Pre-materialized COLO829 external TSA pipeline outputs harmonized alongside fresh tracks in tsamerge
 precomputed_tsa:
-  - run_id: exacto_ilmn_t0
+  - run_id: exacto_pacbio_t0
     timepoints: [T0]
-    sequencing: [ILMN]
-    data_source: SMaHT_DAC_truthset+CCLE_SRR8615617
-    source_kind: truthset
+    sequencing: [PacBio]
+    data_source: PacBio_Revio_HiFi+PacBio_IsoSeq
+    source_kind: pipeline_output
     genomics: ""
     orf_method: Exacto
     epitope_method: tsamerge

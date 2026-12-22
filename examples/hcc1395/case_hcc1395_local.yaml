@@ -78,10 +78,10 @@ timepoints:
 
 # Pre-materialized HCC1395 external TSA pipeline outputs harmonized alongside fresh tracks in tsamerge
 precomputed_tsa:
-  - run_id: exacto_ilmn_t0
+  - run_id: exacto_pacbio_t0
     timepoints: [T0]
-    sequencing: [ILMN]
-    data_source: SEQC2+SEQC2_WashU_RNA
+    sequencing: [PacBio]
+    data_source: CASTLE_PacBio_HiFi+SRR40571719
     source_kind: pipeline_output
     genomics: ""
     orf_method: Exacto

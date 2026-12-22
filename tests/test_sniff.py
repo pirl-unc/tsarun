@@ -485,3 +485,66 @@ def test_prep_sanitize_lens_and_stamp_provenance_header_exact_sniff(tmp_path: Pa
     assert hit_pred.pipeline_version == "6.29.0"
     assert hit_pred.version_confidence == "exact"
     assert hit_pred.tool_versions["mhcflurry"] == "2.5.45"
+
+
+def test_sniff_exacto_read_ids_and_unknown_seq_question_mark(tmp_path: Path) -> None:
+    # 1. Exacto PacBio Revio DNA + PacBio Sequel / CASTLE Iso-Seq RNA
+    ex_pb = tmp_path / "HCC1395_antigen_prediction_proteoform_list.tsv"
+    ex_pb.write_text(
+        "proteoform_id\tamino_acid_sequence\tis_mutant_proteoform\thas_somatic_dna_variant\t"
+        "mutant_amino_acid_segments\tdna_variant_read_names\tassembled_transcript_read_names\n"
+        "1\tGLATEKSRWSG\ttrue\ttrue\t5:5\tm84039_230412_183900_s2/123475712/ccs\tSRR40571719.10100053\n",
+        encoding="utf-8",
+    )
+    hit_pb = sniff_file(ex_pb)
+    assert hit_pb is not None
+    assert hit_pb.pipeline_id == "exacto"
+    assert hit_pb.sequencing == ("PacBio",)
+    assert any("dna_variant_read_names -> PacBio" in e for e in hit_pb.evidence)
+    assert any("assembled_transcript_read_names -> PacBio" in e for e in hit_pb.evidence)
+
+    # 2. Exacto ONT UUID read IDs
+    ex_ont = tmp_path / "S2_antigen_prediction_proteoform_list.tsv"
+    ex_ont.write_text(
+        "proteoform_id\tamino_acid_sequence\tis_mutant_proteoform\tdna_variant_read_names\tassembled_transcript_read_names\n"
+        "1\tGLATEKSRWSG\ttrue\t\t550e8400-e29b-41d4-a716-446655440000\n",
+        encoding="utf-8",
+    )
+    hit_ont = sniff_file(ex_ont)
+    assert hit_ont is not None
+    assert hit_ont.sequencing == ("ONT",)
+
+    # 3. Exacto hybrid (Illumina CASAVA DNA + PacBio Sequel CCS RNA)
+    ex_hyb = tmp_path / "S3_antigen_prediction_proteoform_list.tsv"
+    ex_hyb.write_text(
+        "proteoform_id\tamino_acid_sequence\tis_mutant_proteoform\tdna_variant_read_names\tassembled_transcript_read_names\n"
+        "1\tGLATEKSRWSG\ttrue\tLH00123:45:22ABCDLT3:1:1101:1234:5678\tm54119_190203_061153/52888291/ccs\n",
+        encoding="utf-8",
+    )
+    hit_hyb = sniff_file(ex_hyb)
+    assert hit_hyb is not None
+    assert hit_hyb.sequencing == ("ILMN", "PacBio")
+
+    # 4. Filename implies ILMN while read IDs prove PacBio -> prefers PacBio & warns SEQUENCING_CONFLICT
+    conflict_dir = tmp_path / "conflict"
+    conflict_dir.mkdir()
+    ex_bad = conflict_dir / "COLO829_ilmn_antigen_prediction_proteoform_list.tsv"
+    ex_bad.write_text(
+        "proteoform_id\tamino_acid_sequence\tis_mutant_proteoform\tdna_variant_read_names\tassembled_transcript_read_names\n"
+        "1\tGLATEKSRWSG\ttrue\tm84039_230312_025934_s1/107218282/ccs\tm54026_190120_000756/11600191/ccs\n",
+        encoding="utf-8",
+    )
+    rep_conf = sniff_cached_outputs(conflict_dir)
+    assert rep_conf.artifacts[0].sequencing == ("PacBio",)
+    assert any(w.code == "SEQUENCING_CONFLICT" and "Exacto read-ID columns" in w.message for w in rep_conf.sanity_warnings)
+
+    # 5. Headerless LENS TSV must NOT fabricate ILMN and renders '?' in markdown table
+    lens_dir = tmp_path / "lens_only"
+    lens_dir.mkdir()
+    (lens_dir / "COLO829.lens.base_report.tsv").write_text(
+        "candidate_id\tpeptide\tpep_context\tantigen_source\nC1\tGLATEKSRW\tGLATEKSRWSG\tSNV\n",
+        encoding="utf-8",
+    )
+    rep_lens = sniff_cached_outputs(lens_dir)
+    assert rep_lens.artifacts[0].sequencing == ()
+    assert "| ? | `COLO829.lens.base_report.tsv` |" in rep_lens.to_markdown()
