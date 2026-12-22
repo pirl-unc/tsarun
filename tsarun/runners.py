@@ -542,6 +542,7 @@ def execute_local(
     by_id = {s.step_id: s for s in topo}
     receipts_by_id: dict[str, StepReceipt] = {}
     succeeded_steps: set[str] = set()
+    executed_steps: set[str] = set()
     failed_steps: set[str] = set()
     pending: set[str] = set(by_id.keys())
     in_flight: dict[concurrent.futures.Future[StepReceipt], PlannedStep] = {}
@@ -630,7 +631,9 @@ def execute_local(
                         continue
 
                     # Check provenance-safe resume cache before taking a worker slot
-                    if resume:
+                    # (never reuse cache if any upstream dependency freshly re-executed in this run)
+                    upstream_reran = any(d in executed_steps for d in step.depends_on)
+                    if resume and not upstream_reran:
                         can_reuse, cache_reason = _can_reuse_cached_step(step, logs_dir)
                         if can_reuse:
                             pending.remove(sid)
@@ -674,6 +677,8 @@ def execute_local(
                 receipts_by_id[step.step_id] = rec
                 if rec.status in {"succeeded", "skipped_existing"}:
                     succeeded_steps.add(step.step_id)
+                    if rec.status == "succeeded":
+                        executed_steps.add(step.step_id)
                 else:
                     failed_steps.add(step.step_id)
                     if not continue_on_error:

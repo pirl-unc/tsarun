@@ -14,9 +14,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-runplz = ["runplz>=5.0.0"]
+runplz = ["runplz>=4.6.0"]
 tsamerge = ["tsamerge>=0.6.14"]
-all = ["runplz>=5.0.0", "tsamerge>=0.6.14"]
+all = ["runplz>=4.6.0", "tsamerge>=0.6.14"]
 dev = ["pytest>=8.0", "ruff>=0.6.0", "ty>=1.1,<2"]
 
 [project.scripts]

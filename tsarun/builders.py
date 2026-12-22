@@ -1253,6 +1253,7 @@ def build_stage3_epitope_command(
     out_dir: Path,
     orf_method: str = "",
     mhc_predictor: str = "mhcflurry",
+    topiary_output_mode: str = "fragments",
     cancer_type: str = "",
     data_source: str = "",
     genomics: str = "",
@@ -1274,6 +1275,11 @@ def build_stage3_epitope_command(
 
     # --- Topiary (varcode, varcode+oncoref, isovar [+SV/ncORF], OR external Exacto/LENS/pVACseq) ---
     if pid == "topiary":
+        out_mode = str(extra.get("output_mode") or topiary_output_mode or "fragments").strip().lower()
+        if out_mode not in {"fragments", "fragments_only", "predictions"}:
+            raise ValueError(
+                f"Unsupported Topiary output_mode {out_mode!r}; expected 'fragments', 'fragments_only', or 'predictions'"
+            )
         frag_tsv = str(step_out / f"{label}_topiary_fragments.tsv")
         pred_ext = "csv.gz" if extra.get("compress_predictions", True) else "csv"
         pred_csv = str(step_out / f"{label}_topiary_predictions.{pred_ext}")
@@ -1285,10 +1291,17 @@ def build_stage3_epitope_command(
             or artifacts.get("orf_fragments")
         )
         is_external = orf_low in {"exacto", "lens", "pvacseq"} and bool(external)
-        external_policy = str(extra.get("external_policy") or "rescore")
+        external_policy = (
+            "keep"
+            if (is_external and out_mode == "fragments_only" and orf_low in {"lens", "pvacseq"})
+            else str(extra.get("external_policy") or "rescore")
+        )
+        emit_predictions_csv = out_mode != "fragments_only"
+        use_live_predictor = emit_predictions_csv and not (is_external and external_policy == "keep")
         eff_predictor = mhc_predictor
         if (
-            orf_low == "lens"
+            use_live_predictor
+            and orf_low == "lens"
             and is_external
             and external_policy == "rescore"
             and eff_predictor.strip().lower() == "mhcflurry"
@@ -1300,12 +1313,12 @@ def build_stage3_epitope_command(
             eff_predictor = "mhcflurry-affinity"
 
         cmd = ["topiary"]
-        if not (is_external and external_policy == "keep"):
-            cmd.extend(["--predictor", eff_predictor])
+        if use_live_predictor:
+            cmd.extend(["--predictor", eff_predictor, "--mhc-alleles", *hla_list])
+        elif emit_predictions_csv:
+            cmd.extend(["--mhc-alleles", *hla_list])
         cmd.extend(
             [
-                "--mhc-alleles",
-                *hla_list,
                 "--ensembl-release",
                 str(case.ensembl_release),
                 "--sample-name",
@@ -1314,17 +1327,17 @@ def build_stage3_epitope_command(
                 "--skip-variant-errors",
                 "--output-fragments",
                 frag_tsv,
-                "--output-csv",
-                pred_csv,
                 "--include-provenance",
             ]
         )
-        if extra.get("mhc_peptide_lengths"):
-            cmd.extend(["--mhc-peptide-lengths", str(extra["mhc_peptide_lengths"])])
-        if extra.get("percentile_cutoff") is not None:
-            cmd.extend(["--percentile-cutoff", str(extra["percentile_cutoff"])])
-        if extra.get("only_novel_epitopes"):
-            cmd.append("--only-novel-epitopes")
+        if emit_predictions_csv:
+            cmd.extend(["--output-csv", pred_csv])
+            if extra.get("mhc_peptide_lengths"):
+                cmd.extend(["--mhc-peptide-lengths", str(extra["mhc_peptide_lengths"])])
+            if extra.get("percentile_cutoff") is not None:
+                cmd.extend(["--percentile-cutoff", str(extra["percentile_cutoff"])])
+            if extra.get("only_novel_epitopes"):
+                cmd.append("--only-novel-epitopes")
         if is_external and external:
             cmd.extend(
                 [
@@ -1372,10 +1385,11 @@ def build_stage3_epitope_command(
                 cmd.extend(["--vcf", artifacts["somatic_vcf"]])
             if germ_vcf and extra.get("use_germline_vcf", True):
                 cmd.extend(["--germline-vcf", germ_vcf])
-            if extra.get("all_isoforms", True):
+            if extra.get("all_isoforms", False):
                 cmd.append("--all-isoforms")
 
         # Stamp exact installed Topiary version + structured provenance headers on emitted tables
+        stamp_epi = "tsamerge" if out_mode == "fragments_only" else "Topiary"
         stamp_common: list[str] = [
             "--tool-version",
             "topiary",
@@ -1384,7 +1398,7 @@ def build_stage3_epitope_command(
             "--kv",
             f"orf_method={orf_method or 'varcode'}",
             "--kv",
-            "epitope_method=Topiary",
+            f"epitope_method={stamp_epi}",
         ]
         if timepoints:
             stamp_common.extend(["--kv", f"timepoints={format_plus(timepoints)}"])
@@ -1408,31 +1422,34 @@ def build_stage3_epitope_command(
             "format=topiary_protein_fragment",
             *stamp_common,
         ]
-        stamp_pred_cmd = [
-            sys.executable,
-            "-m",
-            "tsarun.prep",
-            "stamp-provenance-header",
-            "--file",
-            pred_csv,
-            "--kv",
-            "format=topiary_predictions",
-            *stamp_common,
+        shell_lines_list: list[str] = [
+            f"mkdir -p {shlex.quote(str(step_out))}",
+            shlex.join(cmd),
+            shlex.join(stamp_frag_cmd),
         ]
+        outputs_map: dict[str, str] = {
+            "topiary_fragments": frag_tsv,
+            "tsa_output": pred_csv if out_mode == "predictions" else frag_tsv,
+        }
+        if emit_predictions_csv:
+            stamp_pred_cmd = [
+                sys.executable,
+                "-m",
+                "tsarun.prep",
+                "stamp-provenance-header",
+                "--file",
+                pred_csv,
+                "--kv",
+                "format=topiary_predictions",
+                *stamp_common,
+            ]
+            shell_lines_list.append(f"if [ -f {shlex.quote(pred_csv)} ]; then {shlex.join(stamp_pred_cmd)}; fi")
+            outputs_map["topiary_predictions"] = pred_csv
 
         return BuiltCommand(
             command=tuple(cmd),
-            shell_lines=(
-                f"mkdir -p {shlex.quote(str(step_out))}",
-                shlex.join(cmd),
-                shlex.join(stamp_frag_cmd),
-                f"if [ -f {shlex.quote(pred_csv)} ]; then {shlex.join(stamp_pred_cmd)}; fi",
-            ),
-            outputs={
-                "topiary_fragments": frag_tsv,
-                "topiary_predictions": pred_csv,
-                "tsa_output": frag_tsv,
-            },
+            shell_lines=tuple(shell_lines_list),
+            outputs=outputs_map,
             required_binaries=("topiary",),
         )
 
@@ -1913,6 +1930,8 @@ def build_tsamerge_command(
             if case.netmhcpan_bin:
                 cmd.extend(["--netmhcpan-bin", case.netmhcpan_bin])
         cmd.extend(["--selection-mode", exp.tsamerge_selection_mode])
+        if exp.tsamerge_keep_all_peptides:
+            cmd.append("--keep-all-peptides")
     if case.score_cache:
         cmd.extend(["--score-cache", case.score_cache])
     if exp.tsamerge_pdf_report:

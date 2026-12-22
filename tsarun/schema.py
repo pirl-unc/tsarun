@@ -447,6 +447,7 @@ class PrecomputedTSARun:
     expression_source: str = ""
     min_rna_depth: float | None = None
     min_rna_vaf: float | None = None
+    min_gene_expression: float | None = None
     include_unfiltered: bool | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
@@ -482,6 +483,7 @@ class PrecomputedTSARun:
             expression_source=str(data.get("expression_source") or ""),
             min_rna_depth=_optional_float(data.get("min_rna_depth")),
             min_rna_vaf=_optional_float(data.get("min_rna_vaf")),
+            min_gene_expression=_optional_float(data.get("min_gene_expression")),
             include_unfiltered=bool(inc_raw) if inc_raw is not None else None,
             metadata={str(k): str(v) for k, v in meta.items()} if isinstance(meta, Mapping) else {},
         )
@@ -512,6 +514,8 @@ class PrecomputedTSARun:
             out["min_rna_depth"] = self.min_rna_depth
         if self.min_rna_vaf is not None:
             out["min_rna_vaf"] = self.min_rna_vaf
+        if self.min_gene_expression is not None:
+            out["min_gene_expression"] = self.min_gene_expression
         if self.include_unfiltered is not None:
             out["include_unfiltered"] = self.include_unfiltered
         if self.metadata:
@@ -1167,6 +1171,7 @@ class ExperimentSpec:
     include_precomputed_tsa: bool = True
     tracks: tuple[TrackSpec, ...] = ()
     mhc_predictor: str = "mhcflurry"
+    topiary_output_mode: str = "fragments"  # fragments, fragments_only, predictions
     profile: str = "singularity"
     compute_target: str = "local"
     max_parallel: int = 2
@@ -1181,6 +1186,7 @@ class ExperimentSpec:
     tsamerge_score_mhcflurry: bool = True
     tsamerge_score_netmhcpan: bool = False
     tsamerge_selection_mode: str = "union"
+    tsamerge_keep_all_peptides: bool = False
     tsamerge_pdf_report: bool = True
     tsamerge_strict_provenance: bool = False
     tsamerge_extra_args: tuple[str, ...] = ()
@@ -1188,6 +1194,15 @@ class ExperimentSpec:
     ms_search_params: dict[str, Any] = field(default_factory=dict)
     run_verify_ms: bool = False
     verify_ms_exact_il: bool = False
+
+    def __post_init__(self) -> None:
+        mode = (self.topiary_output_mode or "fragments").strip().lower()
+        if mode not in {"fragments", "fragments_only", "predictions"}:
+            raise ValueError(
+                f"Unsupported topiary_output_mode {self.topiary_output_mode!r}; "
+                "expected 'fragments', 'fragments_only', or 'predictions'"
+            )
+        object.__setattr__(self, "topiary_output_mode", mode)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExperimentSpec:
@@ -1208,6 +1223,8 @@ class ExperimentSpec:
         compute: Mapping[str, Any] = raw_compute if isinstance(raw_compute, Mapping) else data
         raw_merge = data.get("tsamerge")
         merge_cfg: Mapping[str, Any] = raw_merge if isinstance(raw_merge, Mapping) else data
+        raw_top = data.get("topiary")
+        top_cfg: Mapping[str, Any] = raw_top if isinstance(raw_top, Mapping) else data
         raw_immuno = data.get("immunopeptidomics")
         immuno_cfg: Mapping[str, Any] = raw_immuno if isinstance(raw_immuno, Mapping) else data
         raw_ms_params = immuno_cfg.get("params") or data.get("ms_search_params")
@@ -1226,6 +1243,9 @@ class ExperimentSpec:
             include_precomputed_tsa=bool(data.get("include_precomputed_tsa", True)),
             tracks=tuple(TrackSpec.from_dict(t) for t in raw_tracks if isinstance(t, Mapping)),
             mhc_predictor=str(data.get("mhc_predictor") or "mhcflurry"),
+            topiary_output_mode=str(
+                top_cfg.get("output_mode") or data.get("topiary_output_mode") or "fragments"
+            ),
             profile=str(data.get("profile") or "singularity"),
             compute_target=str(compute.get("target") or compute.get("compute_target") or "local"),
             max_parallel=max(1, int(compute.get("max_parallel") or 2)),
@@ -1249,6 +1269,9 @@ class ExperimentSpec:
             ),
             tsamerge_selection_mode=str(
                 merge_cfg.get("selection_mode") or data.get("tsamerge_selection_mode") or "union"
+            ),
+            tsamerge_keep_all_peptides=bool(
+                merge_cfg.get("keep_all_peptides", data.get("tsamerge_keep_all_peptides", False))
             ),
             tsamerge_pdf_report=bool(merge_cfg.get("pdf_report", data.get("tsamerge_pdf_report", True))),
             tsamerge_strict_provenance=bool(

@@ -32,7 +32,7 @@ immunopeptidomics:
   run_verify_ms: true
 
 tracks:
-  # 1. Varcode alone (DNA-only from WashU immunoNX consensus VCF) -> Topiary
+  # 1. Varcode alone (DNA-only, single highest-priority isoform per mutation) -> Topiary
   - run_id: immunonx_ilmn_varcode_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
@@ -47,7 +47,7 @@ tracks:
       only_novel_epitopes: true
       use_germline_vcf: false
 
-  # 2. Varcode + OncoRef representative breast cancer (BRCA) bulk RNA -> Topiary
+  # 2. Varcode + OncoRef representative breast cancer (BRCA) bulk RNA (>= 1.0 TPM) -> Topiary
   - run_id: immunonx_ilmn_oncoref_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
@@ -61,6 +61,7 @@ tracks:
       percentile_cutoff: 2.0
       only_novel_epitopes: true
       use_germline_vcf: false
+      min_gene_expression: 1.0
 
   # 3. Patient Illumina RNA (WashU STAR left_align_indels) via Isovar -> Topiary
   - run_id: immunonx_ilmn_isovar_topiary_t0

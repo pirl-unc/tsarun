@@ -12,15 +12,25 @@ from tsarun.runners import write_script_bundle
 from tsarun.schema import ExperimentSpec, PatientCase, TrackSpec
 
 
-def _write_topiary_fragment_tsv(path: Path, *, gene: str, seq: str, orf_mode: str) -> None:
+def _write_topiary_fragment_tsv(
+    path: Path,
+    *,
+    gene: str,
+    seq: str,
+    orf_mode: str,
+    gene_expression: str = "42.5",
+    include_unexpressed: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        f"#orf_method={orf_mode}\n"
-        f"#epitope_method=Topiary\n"
-        "fragment_id\tsource_type\tsequence\tgene\teffect\tsomatic_intervals\n"
-        f"frag_1\tvariant\t{seq}\t{gene}\tp.V600E\t5:6\n",
-        encoding="utf-8",
-    )
+    rows = [
+        f"#orf_method={orf_mode}",
+        "#epitope_method=Topiary",
+        "fragment_id\tsource_type\tsequence\tgene\teffect\tgene_expression\ttarget_intervals",
+        f"frag_1\tvariant:snv\t{seq}\t{gene}\tp.V600E\t{gene_expression}\t[[5, 6]]",
+    ]
+    if include_unexpressed:
+        rows.append("frag_0\tvariant:snv\tMAAAAKLLVVVVPP\tOR2T1\tp.A10V\t0.0\t[[4, 5]]")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def _write_exacto_tsv(path: Path, *, gene: str, seq: str) -> None:
@@ -106,6 +116,7 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     assert tsv_rows[0]["genomics"] == ""
     assert tsv_rows[2]["cancer_type"] == "SKCM"
     assert tsv_rows[2]["expression_source"] == "oncoref:SKCM"
+    assert tsv_rows[2]["min_gene_expression"] == "1.0"
     assert tsv_rows[4]["sequencing"] == "ILMN+PacBio"
     assert tsv_rows[4]["timepoints"] == "T1"
 
@@ -124,7 +135,13 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
         fpath = Path(run.file)
         if run.format == "topiary_fragments":
             gene, seq = ("NRAS", "TAGQEEYSAMRDQYMRTG") if run.run_id == "truth_ilmn_varcode_t0" else ("BRAF", "IGDFGLATEKSRWSGSHQ")
-            _write_topiary_fragment_tsv(fpath, gene=gene, seq=seq, orf_mode=run.orf_method)
+            _write_topiary_fragment_tsv(
+                fpath,
+                gene=gene,
+                seq=seq,
+                orf_mode=run.orf_method,
+                include_unexpressed=(run.orf_method.lower() == "varcode+oncoref"),
+            )
         elif run.format == "exacto_tsv":
             _write_exacto_tsv(fpath, gene="TP53", seq="MCNSSCMGGMNRRPILTI")
 
