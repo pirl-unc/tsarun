@@ -19,6 +19,7 @@ from .preflight import PreflightReport, run_preflight
 from .report import RunReport, build_run_report, write_run_report
 from .schedule import ComputeSchedule, build_compute_schedule, format_short_schedule_banner
 from .schema import PatientCase
+from .site import VALID_RUNPLZ_TARGETS, SiteConfig
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class ExecutionSummary:
     report_md: str = ""
     report_json: str = ""
     report_html: str = ""
+    site_json: str = ""
     receipts: tuple[StepReceipt, ...] = field(default_factory=tuple)
 
     @property
@@ -80,7 +82,7 @@ class ExecutionSummary:
         return all(r.status not in {"failed", "blocked"} for r in self.receipts)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "backend": self.backend,
             "ok": self.ok,
             "out_dir": self.out_dir,
@@ -100,37 +102,179 @@ class ExecutionSummary:
             "report_html": self.report_html,
             "receipts": [r.to_dict() for r in self.receipts],
         }
+        if self.site_json:
+            out["site_json"] = self.site_json
+        return out
 
 
-def _render_runplz_app(plan: ExecutionPlan, schedule: ComputeSchedule) -> str:
-    """Generate a ready-to-run ``runplz`` Python job module executing DAG steps in parallel waves."""
+def _render_runplz_backend_config(site: SiteConfig | None, target_backend: str) -> tuple[list[str], list[str]]:
+    """Build ``runplz`` config imports and ``App(...)`` keyword arguments for a target backend."""
+    imports: list[str] = []
+    app_kwargs: list[str] = []
+    eff = target_backend.strip().lower()
+
+    if eff == "gcp" or (site is not None and site.provider == "gcp" and eff in {"", "gcp"}):
+        imports.append("GcpConfig")
+        gcp_args: list[str] = []
+        if site is not None:
+            if site.project:
+                gcp_args.append(f"project={site.project!r}")
+            if site.zone:
+                gcp_args.append(f"zone={site.zone!r}")
+            if site.machine_type:
+                gcp_args.append(f"machine_type={site.machine_type!r}")
+            if site.boot_disk_gb:
+                gcp_args.append(f"boot_disk_gb={site.boot_disk_gb}")
+            if site.network:
+                gcp_args.append(f"network={site.network!r}")
+            if site.subnet:
+                gcp_args.append(f"subnet={site.subnet!r}")
+            if site.no_address:
+                gcp_args.append("no_address=True")
+            if site.iap_tunnel:
+                gcp_args.append("iap_tunnel=True")
+            if site.service_account:
+                gcp_args.append(f"service_account={site.service_account!r}")
+            if site.scopes:
+                gcp_args.append(f"scopes={site.scopes!r}")
+            gcp_args.append(f"spot={bool(site.spot)!r}")
+            if site.fallback_zones:
+                gcp_args.append(f"fallback_zones={site.fallback_zones!r}")
+        app_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
+    elif eff == "slurm" or (site is not None and site.provider == "slurm" and eff in {"", "slurm"}):
+        imports.append("SlurmConfig")
+        slurm_args: list[str] = []
+        if site is not None:
+            if site.slurm_host:
+                slurm_args.append(f"host={site.slurm_host!r}")
+            if site.slurm_partition:
+                slurm_args.append(f"partition={site.slurm_partition!r}")
+            if site.slurm_gpu_partition:
+                slurm_args.append(f"gpu_partition={site.slurm_gpu_partition!r}")
+            if site.slurm_account:
+                slurm_args.append(f"account={site.slurm_account!r}")
+            if site.slurm_runtime:
+                slurm_args.append(f"runtime={site.slurm_runtime!r}")
+            if site.slurm_sif_cache:
+                slurm_args.append(f"sif_cache_dir={site.slurm_sif_cache!r}")
+            if site.scratch_dir:
+                slurm_args.append(f"work_dir={site.scratch_dir!r}")
+        app_kwargs.append(f"slurm_config=SlurmConfig({', '.join(slurm_args)})")
+    elif eff == "aws":
+        imports.append("AwsConfig")
+        aws_args: list[str] = []
+        if site is not None:
+            if site.aws_region:
+                aws_args.append(f"region={site.aws_region!r}")
+            if site.aws_key_name:
+                aws_args.append(f"key_name={site.aws_key_name!r}")
+            if site.boot_disk_gb:
+                aws_args.append(f"volume_gb={site.boot_disk_gb}")
+            aws_args.append(f"spot={bool(site.spot)!r}")
+        app_kwargs.append(f"aws_config=AwsConfig({', '.join(aws_args)})")
+    elif eff == "brev":
+        imports.append("BrevConfig")
+        app_kwargs.append("brev_config=BrevConfig(auto_create_instances=True)")
+    elif eff == "modal":
+        imports.append("ModalConfig")
+        app_kwargs.append("modal_config=ModalConfig()")
+    elif eff == "colab":
+        imports.append("ColabConfig")
+        app_kwargs.append("colab_config=ColabConfig(high_mem=True)")
+    elif eff == "ssh":
+        imports.append("SshConfig")
+        app_kwargs.append("ssh_config=SshConfig()")
+
+    return imports, app_kwargs
+
+
+def render_runplz_app(
+    plan: ExecutionPlan,
+    schedule: ComputeSchedule,
+    *,
+    site: SiteConfig | None = None,
+    target_backend: str = "",
+) -> str:
+    """Generate a ready-to-run ``runplz`` Python job module distinguishing controller vs worker steps.
+
+    Worker-scoped steps (Tier-A Python, container, CWL, local Snakemake/miniwdl) are decorated
+    with ``@app.function(...)`` and dispatched concurrently via ``.spawn()`` + ``gather()``.
+    Controller-scoped steps (Magnetar/OpenVax, Nextflow ``google-batch``/``slurm``, Cromwell
+    ``GCPBATCH``, Snakemake ``googlebatch``/``slurm``) execute directly on the controller host
+    inside ``@app.local_entrypoint()`` without container double-wrapping.
+    """
+    eff_target = (
+        target_backend or (site.effective_runplz_target() if site is not None else "") or "local"
+    ).strip().lower()
+    cfg_imports, app_kwargs = _render_runplz_backend_config(site, eff_target)
+    runplz_imports = sorted({"App", "Image", "gather", *cfg_imports})
+    by_id = plan.step_map()
+    has_controller = any(s.execution_scope == "controller" for s in plan.steps)
+
+    app_args = [f'"tsarun-{plan.sample_id}-{plan.experiment_name}"', *app_kwargs]
     lines = [
-        '"""Auto-generated runplz job module for tsarun execution plan (wave-parallel)."""',
+        '"""Auto-generated runplz job module for tsarun execution plan (wave-parallel, scope-aware)."""',
         "",
         "from __future__ import annotations",
         "",
-        "import subprocess",
-        "",
-        "from runplz import App, Image, gather",
-        "",
-        f'app = App("tsarun-{plan.sample_id}-{plan.experiment_name}")',
-        "",
     ]
+    if has_controller:
+        lines.append("import concurrent.futures")
+    lines.extend(
+        [
+            "import subprocess",
+            "",
+            f"from runplz import {', '.join(runplz_imports)}",
+            "",
+            f"app = App({', '.join(app_args)})",
+            "",
+        ]
+    )
+
+    default_worker_image = site.effective_runner_image() if site is not None else "ubuntu:22.04"
+    spot_retries = 2 if (site is not None and site.spot) else 0
+
     for step in plan.topological_steps():
+        if step.execution_scope == "controller":
+            fn_name = f"controller_step_{step.step_id}"
+            lines.extend(
+                [
+                    f"# Controller-dispatched step ({step.pipeline_id} / engine={step.engine}):",
+                    "# Launches its own remote cloud/cluster jobs directly from the controller.",
+                    f"def {fn_name}() -> dict[str, object]:",
+                    f"    script = {step.shell_command!r}",
+                    '    proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=False)',
+                    f'    return {{"step_id": {step.step_id!r}, "scope": "controller", "returncode": proc.returncode}}',
+                    "",
+                ]
+            )
+            continue
+
         fn_name = f"step_{step.step_id}"
-        img = (
-            f'Image.from_registry("{step.container_image}")'
-            if step.container_image and "/" in step.container_image
-            else 'Image.from_registry("ubuntu:22.04")'
-        )
-        gpu_arg = f', gpu="{step.resources.gpu}"' if step.resources.gpu else ""
+        if step.container_image and "/" in step.container_image:
+            img = f'Image.from_registry("{step.container_image}")'
+        else:
+            img = f'Image.from_registry("{default_worker_image}")'
+        fn_args = [
+            f"image={img}",
+            f"min_cpu={step.resources.cpus}",
+            f"min_memory={step.resources.memory_gb}",
+            f"min_disk={step.resources.disk_gb}",
+        ]
+        if step.resources.gpu:
+            fn_args.append(f'gpu="{step.resources.gpu}"')
+        if spot_retries:
+            fn_args.append(f"retries={spot_retries}")
+        if step.env:
+            fn_args.append(f"env={dict(step.env)!r}")
         lines.extend(
             [
-                f"@app.function(image={img}, min_cpu={step.resources.cpus}, min_memory={step.resources.memory_gb}, min_disk={step.resources.disk_gb}{gpu_arg})",
+                f"# Worker-dispatched step ({step.pipeline_id} / engine={step.engine})",
+                f"@app.function({', '.join(fn_args)})",
                 f"def {fn_name}() -> dict[str, object]:",
                 f"    script = {step.shell_command!r}",
                 '    proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=False)',
-                f'    return {{"step_id": {step.step_id!r}, "returncode": proc.returncode}}',
+                f'    return {{"step_id": {step.step_id!r}, "scope": "worker", "returncode": proc.returncode}}',
                 "",
             ]
         )
@@ -139,16 +283,41 @@ def _render_runplz_app(plan: ExecutionPlan, schedule: ComputeSchedule) -> str:
         [
             "@app.local_entrypoint()",
             "def main() -> None:",
-            "    # Dispatches each topological wave concurrently via .spawn() + gather()",
+            "    # Dispatches worker steps via .spawn() + gather() and controller steps natively on controller",
         ]
     )
+    if not schedule.waves:
+        lines.append("    return")
     for w in schedule.waves:
-        lines.append(f"    # Wave {w.wave} ({len(w.step_ids)} step(s), est. {w.wall_clock_s:.0f}s, ${w.estimated_usd:.2f})")
-        handles = ", ".join(f"step_{sid}.spawn()" for sid in w.step_ids)
-        lines.append(f"    wave_{w.wave}_res = gather([{handles}])")
+        worker_sids = [sid for sid in w.step_ids if by_id[sid].execution_scope != "controller"]
+        ctrl_sids = [sid for sid in w.step_ids if by_id[sid].execution_scope == "controller"]
+        lines.append(
+            f"    # Wave {w.wave} ({len(w.step_ids)} step(s): {len(worker_sids)} worker, {len(ctrl_sids)} controller, "
+            f"est. {w.wall_clock_s:.0f}s, ${w.estimated_usd:.2f})"
+        )
+        lines.append(f"    wave_{w.wave}_res: list[dict[str, object]] = []")
+        if worker_sids:
+            handles = ", ".join(f"step_{sid}.spawn()" for sid in worker_sids)
+            lines.append(f"    wave_{w.wave}_handles = [{handles}]")
+        if len(ctrl_sids) == 1:
+            lines.append(f"    wave_{w.wave}_res.append(controller_step_{ctrl_sids[0]}())")
+        elif len(ctrl_sids) > 1:
+            lines.append(f"    with concurrent.futures.ThreadPoolExecutor(max_workers={len(ctrl_sids)}) as _pool:")
+            futs = ", ".join(f"_pool.submit(controller_step_{sid})" for sid in ctrl_sids)
+            lines.append(f"        wave_{w.wave}_res.extend(f.result() for f in [{futs}])")
+        if worker_sids:
+            lines.append(f"    wave_{w.wave}_res.extend(gather(wave_{w.wave}_handles))")
         lines.append(f'    print("Wave {w.wave}:", wave_{w.wave}_res)')
+        lines.append(
+            f'    wave_{w.wave}_failed = [r for r in wave_{w.wave}_res if r.get("returncode", 0) != 0]'
+        )
+        lines.append(f"    if wave_{w.wave}_failed:")
+        lines.append(f'        raise RuntimeError(f"Wave {w.wave} failed: {{wave_{w.wave}_failed}}")')
     lines.append("")
     return "\n".join(lines)
+
+
+_render_runplz_app = render_runplz_app
 
 
 def write_script_bundle(
@@ -159,12 +328,15 @@ def write_script_bundle(
     target: str = "local",
     max_parallel: int = 2,
     budget_usd: float | None = None,
+    site: SiteConfig | None = None,
+    runplz_target: str = "",
 ) -> ExecutionSummary:
     """Materialize a complete, auditable, runnable bundle without executing heavy tools.
 
     Writes ``plan.json``, ``dag.md``, ``compute_plan.json``, ``COMPUTE_PLAN.md``,
-    ``preflight.json`` (if ``case`` provided), initial ``status.json`` + ``dashboard.html``,
-    ``configs/*``, ``scripts/*``, ``run_all.sh``, ``runplz_app.py``, and ``tsamerge`` manifests.
+    ``site.json`` (if ``site`` provided), ``preflight.json`` (if ``case`` provided),
+    initial ``status.json`` + ``dashboard.html``, ``configs/*``, ``scripts/*``,
+    ``run_all.sh``, ``runplz_app.py``, and ``tsamerge`` manifests.
     """
     target_dir = Path(out_dir) if out_dir is not None else Path(plan.out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -182,9 +354,15 @@ def write_script_bundle(
         budget_usd=budget_usd,
     )
 
+    site_json_path = ""
+    if site is not None:
+        s_path = target_dir / "site.json"
+        s_path.write_text(json.dumps(site.to_dict(), indent=2) + "\n", encoding="utf-8")
+        site_json_path = str(s_path)
+
     preflight_json_path = ""
     if case is not None:
-        pf = run_preflight(plan, case, backend="script")
+        pf = run_preflight(plan, case, backend="script", site=site)
         pf_path = target_dir / "preflight.json"
         pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
         preflight_json_path = str(pf_path)
@@ -209,12 +387,12 @@ def write_script_bundle(
         body = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
-            f"# Step {idx}: {step.step_id} ({step.stage} / {step.pipeline_id} / engine={step.engine})",
+            f"# Step {idx}: {step.step_id} ({step.stage} / {step.pipeline_id} / engine={step.engine} / scope={step.execution_scope})",
             f"# Depends on: {', '.join(step.depends_on) or 'none'}",
-            "",
-            step.shell_command,
-            "",
         ]
+        if step.remote_outputs:
+            body.append(f"# Remote outputs: {len(step.remote_outputs)} artifact(s) -> {next(iter(step.remote_outputs.values()))}")
+        body.extend(["", step.shell_command, ""])
         script_path.write_text("\n".join(body), encoding="utf-8")
         script_path.chmod(0o755)
         master_lines.append(f'echo "[tsarun {idx}/{len(plan.steps)}] {step.step_id} ({step.display_name})"')
@@ -248,18 +426,42 @@ def write_script_bundle(
         f"- **Materialized TSA Runs (for `tsamerge`):** {len(plan.tsa_runs)}",
         f"- **Skipped / Pruned Combinations:** {len(plan.skipped)}",
         f"- **Estimated Cost (`{schedule.target}`):** `${schedule.budget.estimated_usd:.2f}`",
-        "",
-        "## DAG",
-        "",
-        "```mermaid",
-        plan.to_mermaid_dag().rstrip("\n"),
-        "```",
-        "",
-        "## TSA Runs Emitted to `tsamerge`",
-        "",
-        "| `run_id` | Timepoints | Sequencing | Data Source | Genomics | ORF Method | Epitope Method | Format | Origin |",
-        "|---|---|---|---|---|---|---|---|---|",
     ]
+    if site is not None:
+        dag_lines.append(
+            f"- **Site Profile:** `{site.name}` (`{site.provider}`, nextflow=`{site.effective_nextflow_executor()}`, "
+            f"wdl=`{site.effective_wdl_executor()}`, runplz=`{site.effective_runplz_target()}`)"
+        )
+    dag_lines.extend(
+        [
+            "",
+            "## DAG",
+            "",
+            "```mermaid",
+            plan.to_mermaid_dag().rstrip("\n"),
+            "```",
+            "",
+            "## Steps & Dispatch Scope",
+            "",
+            "| Step | Stage | Engine | Scope | Remote Output Prefix |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for step in plan.topological_steps():
+        first_remote = next(iter(step.remote_outputs.values()), "")
+        remote_prefix = first_remote.rsplit("/", 1)[0] if "/" in first_remote else "-"
+        dag_lines.append(
+            f"| `{step.step_id}` | {step.stage} | `{step.engine}` | `{step.execution_scope}` | `{remote_prefix}` |"
+        )
+    dag_lines.extend(
+        [
+            "",
+            "## TSA Runs Emitted to `tsamerge`",
+            "",
+            "| `run_id` | Timepoints | Sequencing | Data Source | Genomics | ORF Method | Epitope Method | Format | Origin |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+    )
     for run in plan.tsa_runs:
         dag_lines.append(
             f"| `{run.run_id}` | {'+'.join(run.timepoints) or '-'} | {'+'.join(run.sequencing) or '-'} "
@@ -286,7 +488,10 @@ def write_script_bundle(
     dag_md.write_text("\n".join(dag_lines) + "\n", encoding="utf-8")
 
     runplz_script = target_dir / "runplz_app.py"
-    runplz_script.write_text(_render_runplz_app(plan, schedule), encoding="utf-8")
+    runplz_script.write_text(
+        render_runplz_app(plan, schedule, site=site, target_backend=runplz_target),
+        encoding="utf-8",
+    )
 
     monitor = RunMonitor(plan, schedule, target_dir, quiet=True)
     monitor.write_initial_planned()
@@ -305,6 +510,7 @@ def write_script_bundle(
         preflight_json=preflight_json_path,
         dashboard_html=str(monitor.dashboard_path),
         status_json=str(monitor.status_path),
+        site_json=site_json_path,
         receipts=tuple(receipts),
     )
 
@@ -499,6 +705,7 @@ def execute_local(
     continue_on_error: bool = True,
     allow_partial_merge: bool = False,
     quiet: bool = False,
+    site: SiteConfig | None = None,
 ) -> ExecutionSummary:
     """Execute planned DAG locally with wave concurrency, live monitoring, and full forensic QC report."""
     bundle = write_script_bundle(
@@ -508,6 +715,7 @@ def execute_local(
         target=target,
         max_parallel=max_parallel,
         budget_usd=budget_usd,
+        site=site,
     )
     target_dir = Path(bundle.out_dir)
     logs_dir = target_dir / "logs"
@@ -521,7 +729,7 @@ def execute_local(
     )
     pf: PreflightReport | None = None
     if case is not None:
-        pf = run_preflight(plan, case, backend="local")
+        pf = run_preflight(plan, case, backend="local", site=site)
         pf_path = target_dir / "preflight.json"
         pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
 
@@ -716,6 +924,7 @@ def execute_local(
         report_md=str(rep_md),
         report_json=str(rep_json),
         report_html=str(rep_html),
+        site_json=bundle.site_json,
         receipts=ordered_receipts,
     )
     (target_dir / "execution_state.json").write_text(json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8")
@@ -727,36 +936,56 @@ def execute_runplz(
     *,
     out_dir: str | Path | None = None,
     case: PatientCase | None = None,
-    target_backend: str = "slurm",
+    target_backend: str = "",
     budget_usd: float | None = None,
     submit: bool = False,
+    site: SiteConfig | None = None,
 ) -> ExecutionSummary:
-    """Emit a wave-parallel ``runplz`` job bundle and optionally dispatch it via ``runplz <target_backend>``."""
-    target_alias = {
-        "colab": "colab-highmem",
-        "gcp": "gcp-c3-standard-16",
-        "aws": "aws-c7i-4xlarge",
-        "modal": "modal-cpu-8",
-        "brev": "brev-l4",
-    }.get(target_backend, target_backend)
+    """Emit a wave-parallel, scope-aware ``runplz`` job bundle and optionally dispatch it via ``runplz <target>``."""
+    eff_target = (
+        target_backend or (site.effective_runplz_target() if site is not None else "slurm")
+    ).strip().lower()
+    if eff_target not in VALID_RUNPLZ_TARGETS:
+        raise ValueError(
+            f"Unsupported runplz target {eff_target!r}; expected one of {VALID_RUNPLZ_TARGETS}"
+        )
+    if site is not None and eff_target == site.effective_runplz_target():
+        target_alias = site.effective_compute_target()
+    else:
+        target_alias = {
+            "colab": "colab-highmem",
+            "gcp": "gcp-c3-standard-16",
+            "aws": "aws-c7i-4xlarge",
+            "modal": "modal-cpu-8",
+            "brev": "brev-l4",
+            "ssh": "local",
+        }.get(eff_target, eff_target)
+    eff_max_p = site.max_parallel if (site is not None and site.max_parallel is not None) else 8
     bundle = write_script_bundle(
         plan,
         out_dir=out_dir,
         case=case,
         target=target_alias,
-        max_parallel=8,
+        max_parallel=eff_max_p,
         budget_usd=budget_usd,
+        site=site,
+        runplz_target=eff_target,
     )
-    cmd = ["runplz", target_backend, bundle.runplz_script]
+    if case is not None:
+        pf = run_preflight(plan, case, backend="runplz", site=site)
+        pf_path = Path(bundle.out_dir) / "preflight.json"
+        pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    cmd = ["runplz", eff_target, bundle.runplz_script]
     if not submit:
         receipt = StepReceipt(
             step_id="runplz_dispatch",
             status="planned",
             command=shlex.join(cmd),
-            message=f"Generated {bundle.runplz_script}; pass --submit to launch on runplz ({target_backend})",
+            message=f"Generated {bundle.runplz_script}; pass --submit to launch on runplz ({eff_target})",
         )
         return ExecutionSummary(
-            backend=f"runplz:{target_backend}",
+            backend=f"runplz:{eff_target}",
             out_dir=bundle.out_dir,
             plan_json=bundle.plan_json,
             runs_json=bundle.runs_json,
@@ -769,6 +998,7 @@ def execute_runplz(
             preflight_json=bundle.preflight_json,
             dashboard_html=bundle.dashboard_html,
             status_json=bundle.status_json,
+            site_json=bundle.site_json,
             receipts=(receipt,),
         )
 
@@ -784,7 +1014,7 @@ def execute_runplz(
         message=(proc.stderr or proc.stdout or "").strip()[-400:],
     )
     return ExecutionSummary(
-        backend=f"runplz:{target_backend}",
+        backend=f"runplz:{eff_target}",
         out_dir=bundle.out_dir,
         plan_json=bundle.plan_json,
         runs_json=bundle.runs_json,
@@ -797,5 +1027,6 @@ def execute_runplz(
         preflight_json=bundle.preflight_json,
         dashboard_html=bundle.dashboard_html,
         status_json=bundle.status_json,
+        site_json=bundle.site_json,
         receipts=(receipt,),
     )

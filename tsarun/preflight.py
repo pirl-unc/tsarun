@@ -22,6 +22,7 @@ from typing import Any
 
 from .planner import ExecutionPlan, validate_plan_provenance
 from .schema import PatientCase
+from .site import SiteConfig
 
 _BGZF_EOF_BLOCK = bytes.fromhex(
     "1f8b08040000000000ff0600424302001b0003000000000000000000"
@@ -55,8 +56,10 @@ _CORE_BINARIES: tuple[str, ...] = (
     "singularity",
     "apptainer",
     "miniwdl",
+    "cromwell",
     "cwltool",
     "toil-cwl-runner",
+    "raft.py",
     "raft",
     "nexus",
     "exacto",
@@ -64,6 +67,8 @@ _CORE_BINARIES: tuple[str, ...] = (
     "magnetar",
     "openvax",
     "runplz",
+    "gcloud",
+    "gsutil",
 )
 
 
@@ -164,7 +169,11 @@ def check_local_input_file(label: str, path_str: str) -> list[CheckItem]:
         return [CheckItem(name=label, kind="input_file", status="ok", detail="remote URI (validated at staging)", path=path_str)]
 
     p = Path(path_str)
-    if not p.exists():
+    try:
+        exists = p.exists()
+    except OSError as exc:
+        return [CheckItem(name=label, kind="input_file", status="blocker", detail=f"Inaccessible: {exc}", path=path_str)]
+    if not exists:
         return [CheckItem(name=label, kind="input_file", status="blocker", detail="File or directory does not exist", path=path_str)]
 
     if p.is_dir():
@@ -276,19 +285,64 @@ def run_preflight(
     case: PatientCase,
     *,
     backend: str = "local",
+    site: SiteConfig | None = None,
 ) -> PreflightReport:
-    """Validate binaries and input files required by a compiled :class:`ExecutionPlan` before kickoff."""
+    """Validate binaries, site cloud prerequisites, and input files required by :class:`ExecutionPlan`."""
     checks: list[CheckItem] = []
     warnings: list[str] = []
     blockers: list[str] = []
 
-    # 1. Required executables across planned steps
-    req_bins: dict[str, list[str]] = {}
+    if site is not None:
+        checks.append(
+            CheckItem(
+                name="site_profile",
+                kind="site",
+                status="ok",
+                detail=(
+                    f"{site.name} (provider={site.provider}, nextflow={site.effective_nextflow_executor()}, "
+                    f"wdl={site.effective_wdl_executor()}, runplz={site.effective_runplz_target()})"
+                ),
+            )
+        )
+        if site.provider == "gcp":
+            gcloud_bin = shutil.which("gcloud")
+            gsutil_bin = shutil.which("gsutil")
+            if gcloud_bin or gsutil_bin:
+                checks.append(
+                    CheckItem(
+                        name="gcs_cli",
+                        kind="binary",
+                        status="ok",
+                        detail="GCS staging CLI available",
+                        path=gcloud_bin or gsutil_bin or "",
+                    )
+                )
+            else:
+                sev_gcs = "blocker" if backend == "local" else "warning"
+                msg_gcs = "GCP site requires 'gcloud' or 'gsutil' on PATH for GCS artifact staging"
+                checks.append(CheckItem(name="gcs_cli", kind="binary", status=sev_gcs, detail=msg_gcs))
+                if sev_gcs == "blocker":
+                    blockers.append(msg_gcs)
+                else:
+                    warnings.append(msg_gcs)
+            if not site.results_bucket:
+                msg_rb = "GCP site has no results_bucket configured; cross-stage GCS output publication is disabled"
+                checks.append(CheckItem(name="results_bucket", kind="site", status="warning", detail=msg_rb))
+                warnings.append(msg_rb)
+
+    # 1. Required executables across planned steps (distinguishing controller vs worker steps on runplz)
+    req_bins_all: dict[str, list[str]] = {}
+    req_bins_ctrl: dict[str, list[str]] = {}
+    req_bins_worker: dict[str, list[str]] = {}
     for step in plan.topological_steps():
         for b in step.required_binaries:
-            req_bins.setdefault(b, []).append(step.step_id)
+            req_bins_all.setdefault(b, []).append(step.step_id)
+            if step.execution_scope == "controller":
+                req_bins_ctrl.setdefault(b, []).append(step.step_id)
+            else:
+                req_bins_worker.setdefault(b, []).append(step.step_id)
 
-    for b, step_ids in sorted(req_bins.items()):
+    for b, step_ids in sorted(req_bins_all.items()):
         resolved = shutil.which(b)
         if resolved:
             checks.append(
@@ -300,21 +354,40 @@ def run_preflight(
                     path=resolved,
                 )
             )
+        elif backend == "runplz" and b not in req_bins_ctrl and b in req_bins_worker:
+            checks.append(
+                CheckItem(
+                    name=b,
+                    kind="binary",
+                    status="ok",
+                    detail=f"delegated to remote worker container ({len(req_bins_worker[b])} worker step(s))",
+                )
+            )
         else:
             sev = "blocker" if backend == "local" else "warning"
-            msg = f"Missing binary {b!r} required by: {', '.join(step_ids[:4])}"
+            scope_hint = "controller step(s)" if (backend == "runplz" and b in req_bins_ctrl) else "step(s)"
+            msg = f"Missing binary {b!r} required by {scope_hint}: {', '.join(step_ids[:4])}"
             checks.append(CheckItem(name=b, kind="binary", status=sev, detail=msg))
             if sev == "blocker":
                 blockers.append(msg)
             else:
                 warnings.append(msg)
 
-    if "docker" in req_bins:
+    if backend == "runplz":
+        rp = shutil.which("runplz")
+        if rp:
+            checks.append(CheckItem(name="runplz", kind="binary", status="ok", detail="found on PATH", path=rp))
+        else:
+            msg_rp = "Missing 'runplz' CLI required to dispatch runplz_app.py"
+            checks.append(CheckItem(name="runplz", kind="binary", status="warning", detail=msg_rp))
+            warnings.append(msg_rp)
+
+    if "docker" in req_bins_all:
         dk = _probe_docker_daemon()
         if backend == "local" and dk.status != "ok":
             dk = CheckItem(name=dk.name, kind=dk.kind, status="blocker", detail=dk.detail, path=dk.path)
             blockers.append(f"Docker required locally but unavailable: {dk.detail}")
-        elif dk.status != "ok":
+        elif dk.status != "ok" and (backend != "runplz" or "docker" in req_bins_ctrl):
             warnings.append(f"Docker daemon: {dk.detail}")
         checks.append(dk)
 

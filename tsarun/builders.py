@@ -20,6 +20,298 @@ import yaml
 
 from .catalog import PipelineSpec
 from .schema import ExperimentSpec, PatientCase, SequencingDataset, format_plus
+from .site import (
+    SiteConfig,
+    build_magnetar_runtime_profile,
+    render_cromwell_gcp_batch_config,
+    render_nextflow_gcp_batch_config,
+    render_nextflow_slurm_config,
+)
+
+_MAGNETAR_PLATFORM_MAP: dict[str, str] = {
+    "ILMN": "illumina",
+    "PacBio": "pacbio_hifi",
+    "ONT": "ont",
+}
+
+_MAGNETAR_ASSAY_MAP: dict[str, str] = {
+    "wgs": "wgs",
+    "wes": "wes",
+    "exome": "wes",
+    "rna": "bulk_rna",
+    "bulk_rna": "bulk_rna",
+    "cdna": "bulk_rna",
+    "drna": "bulk_rna",
+    "kinnex": "bulk_rna",
+    "scrna": "scrna",
+    "10x": "scrna",
+    "scrna_vdj": "scrna_vdj",
+    "vdj": "scrna_vdj",
+}
+
+
+def nextflow_site_args(
+    site: SiteConfig | None,
+    out_dir: Path,
+    *,
+    sample_id: str = "",
+    experiment_name: str = "",
+) -> tuple[list[str], dict[str, str]]:
+    """Return shared Nextflow ``-c`` flags and generated config files for ``site``.
+
+    Parameters
+    ----------
+    site : SiteConfig or None
+        Active execution site configuration.
+    out_dir : Path
+        Run bundle root directory.
+    sample_id : str, optional
+        Sample identifier for scoping remote ``workDir``.
+    experiment_name : str, optional
+        Experiment name for scoping remote ``workDir``.
+
+    Returns
+    -------
+    tuple[list[str], dict[str, str]]
+        ``(cli_args, generated_files)`` to merge into a Nextflow command.
+    """
+    if site is None:
+        return [], {}
+    executor = site.effective_nextflow_executor()
+    if executor == "google-batch":
+        rel = "configs/gcp_batch.nextflow.config"
+        cfg_text = render_nextflow_gcp_batch_config(
+            site,
+            sample_id=sample_id,
+            experiment_name=experiment_name,
+        )
+        return ["-c", str(out_dir / rel)], {rel: cfg_text}
+    if executor == "slurm":
+        rel = "configs/slurm.nextflow.config"
+        cfg_text = render_nextflow_slurm_config(site)
+        return ["-c", str(out_dir / rel)], {rel: cfg_text}
+    return [], {}
+
+
+def snakemake_site_args(site: SiteConfig | None) -> list[str]:
+    """Return optional Snakemake cloud/cluster executor flags for ``site``."""
+    if site is None:
+        return []
+    executor = site.effective_snakemake_executor()
+    if executor == "googlebatch":
+        args = [
+            "--executor",
+            "googlebatch",
+            "--googlebatch-project",
+            site.project,
+            "--googlebatch-region",
+            site.region,
+        ]
+        if site.work_bucket:
+            args.extend(["--default-storage-provider", "gcs", "--default-storage-prefix", site.work_bucket])
+        return args
+    if executor == "slurm":
+        args = ["--executor", "slurm"]
+        if site.slurm_partition:
+            args.extend(["--default-resources", f"slurm_partition={site.slurm_partition}"])
+        return args
+    return []
+
+
+def wdl_command_for_site(
+    wdl_file: str,
+    inputs_path: Path,
+    step_out: Path,
+    out_dir: Path,
+    *,
+    site: SiteConfig | None,
+    sample_id: str = "",
+    experiment_name: str = "",
+    wdl_runner_override: str = "",
+) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
+    """Build a Cromwell ``GCPBATCH``, Cromwell local, or ``miniwdl`` invocation for a WDL workflow.
+
+    Parameters
+    ----------
+    wdl_file : str
+        WDL entrypoint file or path.
+    inputs_path : Path
+        Generated WDL inputs JSON path.
+    step_out : Path
+        Step output directory (used by ``miniwdl -d``).
+    out_dir : Path
+        Bundle root directory where shared configs live.
+    site : SiteConfig or None
+        Active site profile.
+    sample_id : str, optional
+        Sample identifier for Cromwell GCS root scoping.
+    experiment_name : str, optional
+        Experiment name for Cromwell GCS root scoping.
+    wdl_runner_override : str, optional
+        Per-step runner override (``"miniwdl"`` or ``"cromwell"``).
+
+    Returns
+    -------
+    tuple[list[str], dict[str, str], tuple[str, ...]]
+        ``(command_argv, generated_files, required_binaries)``.
+    """
+    override = wdl_runner_override.strip().lower()
+    if override == "miniwdl":
+        return ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)], {}, ("miniwdl",)
+    if override == "cromwell":
+        if site is not None and site.provider == "gcp":
+            rel = "configs/cromwell_gcp_batch.conf"
+            conf_text = render_cromwell_gcp_batch_config(
+                site, sample_id=sample_id, experiment_name=experiment_name
+            )
+            return (
+                ["cromwell", f"-Dconfig.file={out_dir / rel}", "run", wdl_file, "-i", str(inputs_path)],
+                {rel: conf_text},
+                ("cromwell",),
+            )
+        return ["cromwell", "run", wdl_file, "-i", str(inputs_path)], {}, ("cromwell",)
+
+    eff_exec = site.effective_wdl_executor() if site is not None else "miniwdl"
+    if eff_exec == "cromwell-gcpbatch" and site is not None:
+        rel = "configs/cromwell_gcp_batch.conf"
+        conf_text = render_cromwell_gcp_batch_config(
+            site, sample_id=sample_id, experiment_name=experiment_name
+        )
+        return (
+            ["cromwell", f"-Dconfig.file={out_dir / rel}", "run", wdl_file, "-i", str(inputs_path)],
+            {rel: conf_text},
+            ("cromwell",),
+        )
+    if eff_exec == "cromwell-local":
+        return ["cromwell", "run", wdl_file, "-i", str(inputs_path)], {}, ("cromwell",)
+    return ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)], {}, ("miniwdl",)
+
+
+def build_magnetar_manifest(
+    case: PatientCase,
+    *,
+    timepoints: Sequence[str],
+    sequencing: Sequence[str],
+    tumor_dna: Sequence[SequencingDataset],
+    normal_dna: Sequence[SequencingDataset],
+    tumor_rna: Sequence[SequencingDataset],
+    normal_rna: Sequence[SequencingDataset],
+    site: SiteConfig | None = None,
+) -> dict[str, Any]:
+    """Emit Magnetar's exact verified ``magnetar.patient_manifest.v1`` YAML mapping.
+
+    Parameters
+    ----------
+    case : PatientCase
+        Patient case metadata and HLA/reference settings.
+    timepoints : Sequence[str]
+        Selected timepoints for this Stage-1 step.
+    sequencing : Sequence[str]
+        Selected sequencing platforms for this step.
+    tumor_dna, normal_dna, tumor_rna, normal_rna : Sequence[SequencingDataset]
+        Input sequencing datasets grouped by biological role.
+    site : SiteConfig or None, optional
+        Site profile supplying fallback GRCh38 FASTA/GTF paths.
+
+    Returns
+    -------
+    dict[str, Any]
+        Mapping with ``patient``, ``reference``, and ``samples`` blocks accepted by
+        ``magnetar run --manifest`` and ``openvax run --manifest``.
+    """
+    patient_block: dict[str, Any] = {"id": case.sample_id}
+    if case.cancer_type:
+        patient_block["cancer_type"] = case.cancer_type
+    if case.hla_alleles:
+        patient_block["hla"] = list(case.hla_alleles)
+
+    genome_path = case.genome_fasta or (site.references.grch38_fasta if site is not None else "")
+    gtf_path = case.annotation_gtf or (site.references.grch38_gtf if site is not None else "")
+    ref_block: dict[str, Any] = {"build": case.genome}
+    if genome_path:
+        ref_block["genome"] = genome_path
+    if gtf_path:
+        ref_block["gtf"] = gtf_path
+
+    tp_label = format_plus(timepoints) if timepoints else "T0"
+    samples_list: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _append_dataset(ds: SequencingDataset, role_name: str, default_assay: str, idx: int) -> None:
+        plat = _MAGNETAR_PLATFORM_MAP.get(ds.sequencing, "illumina")
+        assay = _MAGNETAR_ASSAY_MAP.get(ds.assay.strip().lower(), default_assay)
+        base_id = ds.sample_label or f"{case.sample_id}_{role_name}_{plat}_{assay}"
+        sid = base_id if base_id not in seen_ids else f"{base_id}_{idx}"
+        seen_ids.add(sid)
+        entry: dict[str, Any] = {
+            "id": sid,
+            "role": role_name,
+            "platform": plat,
+            "assay": assay,
+        }
+        if role_name == "tumor" and tp_label:
+            entry["timepoint"] = tp_label
+        if ds.bam:
+            entry["bam"] = ds.bam
+        elif ds.cram:
+            entry["cram"] = ds.cram
+        else:
+            if ds.reads_1:
+                entry["r1"] = ds.reads_1
+            if ds.reads_2:
+                entry["r2"] = ds.reads_2
+        samples_list.append(entry)
+
+    for idx, ds in enumerate(normal_dna, 1):
+        _append_dataset(ds, "normal", "wgs", idx)
+    for idx, ds in enumerate(tumor_dna, 1):
+        _append_dataset(ds, "tumor", "wgs", idx)
+    for idx, ds in enumerate(tumor_rna, 1):
+        _append_dataset(ds, "tumor", "bulk_rna", idx)
+    for idx, ds in enumerate(normal_rna, 1):
+        _append_dataset(ds, "normal", "bulk_rna", idx)
+
+    return {
+        "patient": patient_block,
+        "reference": ref_block,
+        "samples": samples_list,
+    }
+
+
+def build_raft_config(raft_root: Path, *, lens_refs: str = "") -> dict[str, Any]:
+    """Build PIRL RAFT ``.raft.cfg`` JSON configuration for a LENS project workspace."""
+    return {
+        "filesystem": {
+            "projects": str(raft_root / "projects"),
+            "references": lens_refs or str(raft_root / "references"),
+            "fastqs": str(raft_root / "fastqs"),
+            "imgs": str(raft_root / "imgs"),
+            "metadata": str(raft_root / "metadata"),
+            "shared": str(raft_root / "shared"),
+        },
+        "nextflow_repos": {
+            "nextflow_modules": "https://gitlab.com/landscape-of-effective-neoantigens-software/nextflow/modules"
+        },
+        "nextflow_subgroups": {
+            "nextflow_module_subgroups": ["Tools", "Projects", "Datasets"]
+        },
+        "analysis_repos": {},
+    }
+
+
+def build_raft_nextflow_config(*, include_config: str = "") -> str:
+    """Build PIRL RAFT ``.nextflow.config`` with optional shared GCP/Slurm ``includeConfig``."""
+    lines = [
+        "manifest.mainScript = 'main.nf'",
+        "",
+        "process {",
+        "  errorStrategy = 'retry'",
+        "  maxRetries = 3",
+        "}",
+    ]
+    if include_config:
+        lines.extend(["", f"includeConfig '{include_config}'"])
+    return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
@@ -134,12 +426,14 @@ def build_canonical_csq_prep_step(
     step_id: str,
     input_vcf: str,
     out_dir: Path,
+    site: SiteConfig | None = None,
 ) -> BuiltCommand:
     """Build canonical/MANE coding CSQ VCF pre-filter step for ``nf-core/epitopeprediction``."""
     step_out = out_dir / "prep" / step_id
     canon_vcf = str(step_out / "somatic_canonical_coding.vep.vcf")
+    py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
     cmd = [
-        sys.executable,
+        py_bin,
         "-m",
         "tsarun.prep",
         "filter-canonical-csq",
@@ -161,12 +455,14 @@ def build_sanitize_lens_prep_step(
     step_id: str,
     input_lens: str,
     out_dir: Path,
+    site: SiteConfig | None = None,
 ) -> BuiltCommand:
     """Build LENS v1.9+ column sanitization step for ``topiary --external-input``."""
     step_out = out_dir / "prep" / step_id
     sanitized_tsv = str(step_out / "lens_sanitized_for_topiary.tsv")
+    py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
     cmd = [
-        sys.executable,
+        py_bin,
         "-m",
         "tsarun.prep",
         "sanitize-lens-for-topiary",
@@ -193,12 +489,18 @@ def build_stage1_command(
     out_dir: Path,
     profile: str = "singularity",
     params: Mapping[str, Any] | None = None,
+    site: SiteConfig | None = None,
+    experiment_name: str = "",
 ) -> BuiltCommand:
     """Build concrete Stage-1 (genomics or end-to-end) invocation, configs, and expected outputs."""
     extra = dict(params or {})
     step_out = out_dir / "runs" / step_id
     cfg_dir = out_dir / "configs"
     label = _step_label(case, timepoints, sequencing)
+    eff_profile = site.effective_container_profile(fallback=profile) if site is not None else profile
+    nf_site_args, nf_site_files = nextflow_site_args(
+        site, out_dir, sample_id=case.sample_id, experiment_name=experiment_name
+    )
 
     tumor_dna = case.datasets_for(timepoints, "tumor_dna", sequencing)
     normal_dna = case.datasets_for(timepoints, "normal_dna", sequencing)
@@ -211,26 +513,72 @@ def build_stage1_command(
 
     pid = spec.id
 
-    # --- Magnetar (multi-modality ILMN/PacBio/ONT/hybrid via runplz) ---
+    # --- Magnetar (controller-level launcher delegating to Magnetar's native runplz backends) ---
     if pid == "magnetar":
         manifest_path = cfg_dir / f"{step_id}_magnetar.yaml"
-        manifest_obj: dict[str, Any] = {
-            "patient_id": case.sample_id,
-            "sample_label": label,
-            "genome": case.genome,
-            "timepoints": list(timepoints),
-            "sequencing": list(sequencing),
-            "tumor_dna": [d.to_dict() for d in tumor_dna],
-            "normal_dna": [d.to_dict() for d in normal_dna],
-            "tumor_rna": [d.to_dict() for d in tumor_rna],
+        manifest_obj = build_magnetar_manifest(
+            case,
+            timepoints=timepoints,
+            sequencing=sequencing,
+            tumor_dna=tumor_dna,
+            normal_dna=normal_dna,
+            tumor_rna=tumor_rna,
+            normal_rna=normal_rna,
+            site=site,
+        )
+        gen_files: dict[str, str] = {
+            f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)
         }
-        if normal_rna:
-            manifest_obj["normal_rna"] = [d.to_dict() for d in normal_rna]
-        if case.cancer_type:
-            manifest_obj["cancer_type"] = case.cancer_type
-        cmd = ["magnetar", "run", "--manifest", str(manifest_path), "-o", str(step_out)]
-        if extra.get("gpu", True):
-            cmd.append("--gpu")
+        mag_backend = str(
+            extra.get("backend")
+            or (site.effective_runplz_target() if site is not None else "local")
+        )
+        use_gpu = bool(extra.get("gpu", bool(site.gpu_type) if site is not None else True))
+        remote_out = site.step_remote_prefix(case.sample_id, experiment_name, step_id) if site is not None else ""
+        if extra.get("mode") == "workflow":
+            profile_path = cfg_dir / f"{step_id}_magnetar_profile.yaml"
+            prof_obj = build_magnetar_runtime_profile(site) if site is not None else {"backend": mag_backend, "use_gpu": use_gpu}
+            gen_files[f"configs/{profile_path.name}"] = yaml.safe_dump(prof_obj, sort_keys=False)
+            cmd = [
+                "magnetar",
+                "workflow",
+                "build",
+                "--manifest",
+                str(manifest_path),
+                "--profile",
+                str(profile_path),
+                "--backend",
+                mag_backend,
+                "-o",
+                str(step_out),
+            ]
+            if use_gpu:
+                cmd.append("--gpu")
+            if extra.get("submit"):
+                cmd.append("--submit")
+        else:
+            if site is not None:
+                profile_path = cfg_dir / f"{step_id}_magnetar_profile.yaml"
+                gen_files[f"configs/{profile_path.name}"] = yaml.safe_dump(
+                    build_magnetar_runtime_profile(site), sort_keys=False
+                )
+            cmd = [
+                "magnetar",
+                "run",
+                "--manifest",
+                str(manifest_path),
+                "--backend",
+                mag_backend,
+                "-o",
+                remote_out or str(step_out),
+            ]
+            if remote_out:
+                cmd.extend(["--staging-dir", str(step_out)])
+            if use_gpu:
+                cmd.append("--gpu")
+                gpu_type = str(extra.get("gpu_type") or (site.gpu_type if site is not None else ""))
+                if gpu_type:
+                    cmd.extend(["--gpu-type", gpu_type])
         outputs = {
             "somatic_vcf": str(step_out / "variants" / f"{label}.somatic.vcf.gz"),
             "germline_vcf": str(step_out / "variants" / f"{label}.germline.vcf.gz"),
@@ -245,7 +593,7 @@ def build_stage1_command(
         return BuiltCommand(
             command=tuple(cmd),
             outputs=outputs,
-            generated_files={f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)},
+            generated_files=gen_files,
             required_binaries=("magnetar",),
         )
 
@@ -260,7 +608,9 @@ def build_stage1_command(
             else ("longcallD.cwl" if has_long else "strelka2_region.cwl")
         )
         cwl_workflow = str(extra.get("cwl_workflow") or default_wf)
-        cwl_runner = str(extra.get("cwl_runner") or "cwltool")
+        cwl_runner = str(
+            extra.get("cwl_runner") or (site.effective_cwl_runner() if site is not None else "cwltool")
+        )
         cwl_inputs: dict[str, Any] = {
             "sample_id": label,
             "sequencing": list(sequencing),
@@ -274,13 +624,9 @@ def build_stage1_command(
             "output_prefix": label,
         }
         cmd = [cwl_runner]
-        if cwl_runner == "cwltool":
-            if profile == "singularity":
-                cmd.append("--singularity")
-            cmd.extend(["--outdir", str(step_out)])
-        else:
-            cmd.extend(["--outdir", str(step_out)])
-        cmd.extend([cwl_workflow, str(inputs_path)])
+        if cwl_runner == "cwltool" and eff_profile == "singularity":
+            cmd.append("--singularity")
+        cmd.extend(["--outdir", str(step_out), cwl_workflow, str(inputs_path)])
         return BuiltCommand(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
@@ -301,7 +647,9 @@ def build_stage1_command(
         is_pb = "PacBio" in sequencing
         default_wf = "pacbio_kinnex_isoseq_pigeon.cwl" if is_pb else "sentieon_STAR_sort.cwl"
         cwl_workflow = str(extra.get("cwl_workflow") or default_wf)
-        cwl_runner = str(extra.get("cwl_runner") or "cwltool")
+        cwl_runner = str(
+            extra.get("cwl_runner") or (site.effective_cwl_runner() if site is not None else "cwltool")
+        )
         cwl_inputs = {
             "sample_id": label,
             "sequencing": list(sequencing),
@@ -313,7 +661,7 @@ def build_stage1_command(
             "output_prefix": label,
         }
         cmd = [cwl_runner]
-        if cwl_runner == "cwltool" and profile == "singularity":
+        if cwl_runner == "cwltool" and eff_profile == "singularity":
             cmd.append("--singularity")
         cmd.extend(["--outdir", str(step_out), cwl_workflow, str(inputs_path)])
         return BuiltCommand(
@@ -334,17 +682,20 @@ def build_stage1_command(
             required_binaries=(cwl_runner,),
         )
 
-    # --- OpenVax front-door (Magnetar + Vaxrank/Isovar/Topiary) ---
+    # --- OpenVax front-door (controller-level launcher -> Magnetar + Vaxrank/Isovar/Topiary) ---
     if pid == "openvax":
         manifest_path = cfg_dir / f"{step_id}_openvax.yaml"
-        manifest_obj = {
-            "patient_id": case.sample_id,
-            "sample_label": label,
-            "genome": case.genome,
-            "tumor_dna": [d.to_dict() for d in tumor_dna],
-            "normal_dna": [d.to_dict() for d in normal_dna],
-            "tumor_rna": [d.to_dict() for d in tumor_rna],
-        }
+        manifest_obj = build_magnetar_manifest(
+            case,
+            timepoints=timepoints,
+            sequencing=sequencing,
+            tumor_dna=tumor_dna,
+            normal_dna=normal_dna,
+            tumor_rna=tumor_rna,
+            normal_rna=normal_rna,
+            site=site,
+        )
+        gen_files = {f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)}
         cmd = [
             "openvax",
             "run",
@@ -355,6 +706,16 @@ def build_stage1_command(
             "-o",
             str(step_out),
         ]
+        if site is not None:
+            profile_path = cfg_dir / f"{step_id}_magnetar_profile.yaml"
+            gen_files[f"configs/{profile_path.name}"] = yaml.safe_dump(
+                build_magnetar_runtime_profile(site), sort_keys=False
+            )
+            cmd.extend(["--profile", str(profile_path), "--backend", site.effective_runplz_target()])
+            if site.gpu_type:
+                cmd.extend(["--gpu", "--gpu-type", site.gpu_type])
+        elif extra.get("gpu"):
+            cmd.append("--gpu")
         if extra.get("submit_workflow"):
             cmd.append("--submit-workflow")
         return BuiltCommand(
@@ -366,52 +727,94 @@ def build_stage1_command(
                 "hla_file": str(step_out / "hla" / f"{label}.hla.txt"),
                 "tsa_output": str(step_out / "vaxrank" / f"{label}_vaxrank_peptides.csv"),
             },
-            generated_files={f"configs/{manifest_path.name}": yaml.safe_dump(manifest_obj, sort_keys=False)},
+            generated_files=gen_files,
             required_binaries=("openvax",),
         )
 
-    # --- LENS (via RAFT / Nextflow, default immunoNX genomics) ---
+    # --- LENS (aligned with PIRL raft.py CLI: init-project, load-manifest, load-reference, run-workflow) ---
     if pid == "lens":
-        manifest_path = cfg_dir / f"{step_id}_lens_manifest.tsv"
-        rows = ["Patient_Name\tRun_Name\tDataset\tFile_Prefix\tSequencing_Type\tPlatform"]
+        raft_bin = str(extra.get("raft_bin") or "raft.py")
+        raft_root = step_out / "raft_root"
+        manifest_path = cfg_dir / f"{step_id}_lens_manifest.csv"
+        raft_cfg_path = cfg_dir / f"{step_id}_raft.cfg"
+        raft_nf_cfg_path = cfg_dir / f"{step_id}_raft_nextflow.config"
+
+        # PIRL RAFT load-manifest CSV schema (verified from raft/src/raft.py:load_manifest)
+        rows = ["Sample_ID,Patient_ID,File_Prefix,Dataset,Treatment,Sample_Type,Sequencing_Method,Tissue"]
         for ds in (*normal_dna, *tumor_dna, *tumor_rna):
-            ds_type = "Normal" if ds.role == "normal_dna" else ("Tumor_RNA" if "rna" in ds.role else "Tumor")
-            rows.append(f"{case.sample_id}\t{label}\t{ds_type}\t{ds.primary_path}\t{ds.assay}\t{ds.sequencing}")
+            if ds.role == "normal_dna":
+                sample_type, seq_method = "Normal", ds.assay or "WGS"
+            elif "rna" in ds.role:
+                sample_type, seq_method = "Tumor", "RNA"
+            else:
+                sample_type, seq_method = "Tumor", ds.assay or "WGS"
+            prefix = ds.primary_path
+            dataset_name = ds.data_source or case.sample_id
+            rows.append(
+                f"{label},{case.sample_id},{prefix},{dataset_name},Untreated,{sample_type},{seq_method},{case.cancer_type or 'Tumor'}"
+            )
+
+        lens_refs = str(extra.get("lens_refs") or (site.references.lens_refs if site is not None else ""))
         version = str(extra.get("version") or spec.default_version or "1.9.4")
-        input_data = "bams" if (td0 and td0.is_aligned) else "fastqs"
-        cmd = [
-            "raft",
-            "run",
-            "--project-id",
-            step_id,
-            "--workflow",
-            "lens",
-            "--version",
-            version,
-            "--species",
-            str(extra.get("species") or "human"),
-            "--input-data",
-            input_data,
-            "--manifest",
-            str(manifest_path),
+        include_cfg = nf_site_args[1] if len(nf_site_args) >= 2 and nf_site_args[0] == "-c" else ""
+        raft_cfg_obj = build_raft_config(raft_root, lens_refs=lens_refs)
+        raft_nf_text = build_raft_nextflow_config(include_config=include_cfg)
+
+        nf_param_tokens = ["-profile", eff_profile, *nf_site_args]
+        if site is not None and site.effective_nextflow_executor() == "google-batch":
+            nf_param_tokens.extend(["-w", site.nextflow_work_dir(case.sample_id, experiment_name)])
+        nf_params_str = " ".join(nf_param_tokens)
+
+        init_cmd = [raft_bin, "init-project", "-p", step_id]
+        load_man_cmd = [raft_bin, "load-manifest", "-p", step_id, "-c", manifest_path.name]
+        load_mod_cmd = [raft_bin, "load-module", "-p", step_id, "-m", "lens", "-b", version]
+        run_wf_cmd = [raft_bin, "run-workflow", "-p", step_id, "-w", "main", "-n", nf_params_str]
+
+        shell_lines_lens: list[str] = [
+            f"mkdir -p {shlex.quote(str(raft_root / 'projects'))} {shlex.quote(str(raft_root / 'metadata'))} "
+            f"{shlex.quote(str(raft_root / 'fastqs'))} {shlex.quote(str(raft_root / 'references'))} "
+            f"{shlex.quote(str(raft_root / 'imgs'))} {shlex.quote(str(raft_root / 'shared'))}",
+            f"cp {shlex.quote(str(raft_cfg_path))} {shlex.quote(str(raft_root / '.raft.cfg'))}",
+            f"cp {shlex.quote(str(raft_nf_cfg_path))} {shlex.quote(str(raft_root / '.nextflow.config'))}",
+            f"cp {shlex.quote(str(manifest_path))} {shlex.quote(str(raft_root / 'metadata' / manifest_path.name))}",
+            f"(cd {shlex.quote(str(raft_root))} && {shlex.join(init_cmd)})",
+            f"(cd {shlex.quote(str(raft_root))} && {shlex.join(load_man_cmd)})",
         ]
-        lens_report = str(step_out / "lens" / f"{label}.lens.tsv")
+        if lens_refs:
+            load_ref_cmd = [raft_bin, "load-reference", "-p", step_id, "-f", lens_refs]
+            shell_lines_lens.append(f"(cd {shlex.quote(str(raft_root))} && {shlex.join(load_ref_cmd)})")
+        shell_lines_lens.extend(
+            [
+                f"(cd {shlex.quote(str(raft_root))} && {shlex.join(load_mod_cmd)})",
+                f"(cd {shlex.quote(str(raft_root))} && {shlex.join(run_wf_cmd)})",
+            ]
+        )
+
+        proj_out = raft_root / "projects" / step_id / "outputs"
+        lens_report = str(proj_out / "lens" / f"{label}.lens.tsv")
+        gen_files = {
+            f"configs/{manifest_path.name}": "\n".join(rows) + "\n",
+            f"configs/{raft_cfg_path.name}": json.dumps(raft_cfg_obj, indent=2) + "\n",
+            f"configs/{raft_nf_cfg_path.name}": raft_nf_text,
+            **nf_site_files,
+        }
         return BuiltCommand(
-            command=tuple(cmd),
+            command=tuple(run_wf_cmd),
+            shell_lines=tuple(shell_lines_lens),
             outputs={
-                "somatic_vcf": str(step_out / "variants" / f"{label}.somatic.vcf.gz"),
-                "germline_vcf": str(step_out / "variants" / f"{label}.germline.vcf.gz"),
-                "tumor_rna_bam": str(step_out / "alignments" / f"{label}.rna.bam"),
-                "fusions_tsv": str(step_out / "fusions" / f"{label}.fusions.tsv"),
-                "hla_file": str(step_out / "hla" / f"{label}.hla.txt"),
+                "somatic_vcf": str(proj_out / "variants" / f"{label}.somatic.vcf.gz"),
+                "germline_vcf": str(proj_out / "variants" / f"{label}.germline.vcf.gz"),
+                "tumor_rna_bam": str(proj_out / "alignments" / f"{label}.rna.bam"),
+                "fusions_tsv": str(proj_out / "fusions" / f"{label}.fusions.tsv"),
+                "hla_file": str(proj_out / "hla" / f"{label}.hla.txt"),
                 "lens_report": lens_report,
                 "tsa_output": lens_report,
             },
-            generated_files={f"configs/{manifest_path.name}": "\n".join(rows) + "\n"},
-            required_binaries=("raft", "nextflow"),
+            generated_files=gen_files,
+            required_binaries=(raft_bin, "nextflow"),
         )
 
-    # --- immunoNX (Griffith Lab WDL) ---
+    # --- immunoNX (Griffith Lab WDL: Cromwell GCPBATCH or miniwdl fallback) ---
     if pid == "immunonx":
         inputs_path = cfg_dir / f"{step_id}_immunonx_inputs.json"
         wdl_inputs: dict[str, Any] = {
@@ -424,12 +827,17 @@ def build_stage1_command(
             "immuno.tumor_rna_r1": tr0.reads_1 if tr0 else "",
             "immuno.tumor_rna_r2": tr0.reads_2 if tr0 else "",
         }
-        runner_bin = str(extra.get("wdl_runner") or "miniwdl")
         wdl_file = str(extra.get("wdl_path") or "immuno.wdl")
-        if runner_bin == "cromwell":
-            cmd = ["cromwell", "run", wdl_file, "-i", str(inputs_path)]
-        else:
-            cmd = ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)]
+        cmd, wdl_files, wdl_bins = wdl_command_for_site(
+            wdl_file,
+            inputs_path,
+            step_out,
+            out_dir,
+            site=site,
+            sample_id=case.sample_id,
+            experiment_name=experiment_name,
+            wdl_runner_override=str(extra.get("wdl_runner") or ""),
+        )
         return BuiltCommand(
             command=tuple(cmd),
             outputs={
@@ -440,11 +848,14 @@ def build_stage1_command(
                 "expression_tsv": str(step_out / "rna" / f"{label}.expression.tsv"),
                 "hla_file": str(step_out / "hla" / f"{label}.hla.txt"),
             },
-            generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
-            required_binaries=(runner_bin,),
+            generated_files={
+                f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n",
+                **wdl_files,
+            },
+            required_binaries=wdl_bins,
         )
 
-    # --- PIRL Nexus (short-read & long-read Nextflow workflows) ---
+    # --- PIRL Nexus (short-read & long-read Nextflow workflows via -params-file) ---
     if pid in {"nexus-sr", "nexus-lr"}:
         is_lr = pid == "nexus-lr"
         wf_dna = (
@@ -453,53 +864,116 @@ def build_stage1_command(
             else "variant_calling_short-read-dna-somatic.nf"
         )
         samples_tsv = cfg_dir / f"{step_id}_nexus_samples.tsv"
-        rows = ["sample_id\ttumor_bam_file\ttumor_bai_file\tnormal_bam_file\tnormal_bai_file"]
-        rows.append(
-            f"{label}\t{td0.primary_path if td0 else ''}\t{td0.bai if td0 else ''}\t"
-            f"{nd0.primary_path if nd0 else ''}\t{nd0.bai if nd0 else ''}"
-        )
-        dna_cmd = [
-            "nexus",
-            "run",
-            "--nf-workflow",
-            wf_dna,
-            "--samples_tsv_file",
-            str(samples_tsv),
-            "--output_dir",
-            str(step_out / "dna"),
-            "-profile",
-            profile,
-        ]
+        dna_params_yaml = cfg_dir / f"{step_id}_nexus_dna_params.yaml"
+        if is_lr:
+            rows = [
+                "sample_id\ttumor_bam_file\ttumor_bam_bai_file\tnormal_bam_file\tnormal_bam_bai_file\tnormal_small_variants_vcf_file",
+                f"{label}\t{td0.primary_path if td0 else ''}\t{td0.bai if td0 else ''}\t"
+                f"{nd0.primary_path if nd0 else ''}\t{nd0.bai if nd0 else ''}\t{case.germline_vcf}",
+            ]
+            default_methods = "clairs,deepsomatic,severus"
+        else:
+            t_path = td0.primary_path if td0 else ""
+            t_bai = td0.bai if td0 else ""
+            n_path = nd0.primary_path if nd0 else ""
+            n_bai = nd0.bai if nd0 else ""
+            rows = [
+                "sample_id\ttumor_bam_file\ttumor_bam_bai_file\tnormal_bam_file\tnormal_bam_bai_file\t"
+                "tumor_bam_file_no_realign\ttumor_bam_bai_file_no_realign\t"
+                "normal_bam_file_no_realign\tnormal_bam_bai_file_no_realign\tnormal_sample_id\tsex",
+                f"{label}\t{t_path}\t{t_bai}\t{n_path}\t{n_bai}\t"
+                f"{t_path}\t{t_bai}\t{n_path}\t{n_bai}\t{case.sample_id}_normal\t{extra.get('sex') or 'female'}",
+            ]
+            default_methods = "mutect2,strelka2,manta"
+
+        dna_params: dict[str, Any] = {
+            "samples_tsv_file": str(samples_tsv),
+            "output_dir": str(step_out / "dna"),
+            "reference_genome_fasta_file": case.genome_fasta or f"{case.genome}.fa",
+            "methods": str(extra.get("methods") or default_methods),
+        }
+        launcher = str(extra.get("launcher") or "nexus").strip().lower()
+        if launcher == "nextflow":
+            dna_cmd = [
+                "nextflow",
+                "run",
+                wf_dna,
+                "-profile",
+                eff_profile,
+                *nf_site_args,
+                "-params-file",
+                str(dna_params_yaml),
+                "-resume",
+            ]
+            req_bins: tuple[str, ...] = ("nextflow",)
+        else:
+            dna_cmd = [
+                "nexus",
+                "run",
+                "--nf-workflow",
+                wf_dna,
+                "-profile",
+                eff_profile,
+                *nf_site_args,
+                "-params-file",
+                str(dna_params_yaml),
+            ]
+            req_bins = ("nexus", "nextflow")
+
         shell_lines = [f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(dna_cmd)]
-        outputs: dict[str, str] = {
+        outputs = {
             "somatic_vcf": str(step_out / "dna" / f"{label}.somatic.vcf.gz"),
             "germline_vcf": str(step_out / "dna" / f"{label}.germline.vcf.gz"),
             "sv_vcf": str(step_out / "dna" / f"{label}.sv.vcf.gz"),
             "tumor_dna_bam": td0.bam if (td0 and td0.bam) else str(step_out / "dna" / f"{label}.tumor.bam"),
             "hla_file": str(step_out / "hla" / f"{label}.hla.txt"),
         }
-        gen_files = {f"configs/{samples_tsv.name}": "\n".join(rows) + "\n"}
+        gen_files = {
+            f"configs/{samples_tsv.name}": "\n".join(rows) + "\n",
+            f"configs/{dna_params_yaml.name}": yaml.safe_dump(dna_params, sort_keys=False),
+            **nf_site_files,
+        }
         if tr0 is not None:
             rna_tsv = cfg_dir / f"{step_id}_nexus_rna.tsv"
-            rna_rows = ["sample_id\tbam_file\tbai_file", f"{label}\t{tr0.primary_path}\t{tr0.bai}"]
+            rna_params_yaml = cfg_dir / f"{step_id}_nexus_rna_params.yaml"
+            rna_rows = ["sample_id\tbam_file\tbam_bai_file", f"{label}\t{tr0.primary_path}\t{tr0.bai}"]
+            rna_params: dict[str, Any] = {
+                "samples_tsv_file": str(rna_tsv),
+                "output_dir": str(step_out / "rna"),
+                "reference_genome_fasta_file": case.genome_fasta or f"{case.genome}.fa",
+                "reference_gene_annotation_file": case.annotation_gtf or f"{case.genome}.gtf",
+            }
             gen_files[f"configs/{rna_tsv.name}"] = "\n".join(rna_rows) + "\n"
+            gen_files[f"configs/{rna_params_yaml.name}"] = yaml.safe_dump(rna_params, sort_keys=False)
             wf_rna = (
                 "isoform_characterization_long-read.nf"
                 if is_lr
                 else "isoform_characterization_short-read.nf"
             )
-            rna_cmd = [
-                "nexus",
-                "run",
-                "--nf-workflow",
-                wf_rna,
-                "--samples_tsv_file",
-                str(rna_tsv),
-                "--output_dir",
-                str(step_out / "rna"),
-                "-profile",
-                profile,
-            ]
+            if launcher == "nextflow":
+                rna_cmd = [
+                    "nextflow",
+                    "run",
+                    wf_rna,
+                    "-profile",
+                    eff_profile,
+                    *nf_site_args,
+                    "-params-file",
+                    str(rna_params_yaml),
+                    "-resume",
+                ]
+            else:
+                rna_cmd = [
+                    "nexus",
+                    "run",
+                    "--nf-workflow",
+                    wf_rna,
+                    "-profile",
+                    eff_profile,
+                    *nf_site_args,
+                    "-params-file",
+                    str(rna_params_yaml),
+                ]
             shell_lines.append(shlex.join(rna_cmd))
             outputs["tumor_rna_bam"] = tr0.bam or str(step_out / "rna" / f"{label}.rna.bam")
             outputs["fusions_tsv"] = str(step_out / "rna" / f"{label}.fusions.tsv")
@@ -508,10 +982,91 @@ def build_stage1_command(
             shell_lines=tuple(shell_lines),
             outputs=outputs,
             generated_files=gen_files,
-            required_binaries=("nexus", "nextflow"),
+            required_binaries=req_bins,
         )
 
-    # --- nextNEOpi (Nextflow, hardened 50 GB config built-in) ---
+    # --- PIRL Nexus native Exacto subworkflow (peptide_prediction_exacto.nf) ---
+    if pid == "nexus-exacto":
+        is_ont = "ONT" in sequencing and "PacBio" not in sequencing
+        samples_tsv = cfg_dir / f"{step_id}_nexus_exacto_samples.tsv"
+        params_yaml = cfg_dir / f"{step_id}_nexus_exacto_params.yaml"
+        rows = [
+            "sample_id\ttumor_dna_fastq_file\tnormal_dna_fastq_file\ttumor_rna_fastq_file",
+            f"{label}\t{td0.primary_path if td0 else ''}\t{nd0.primary_path if nd0 else ''}\t{tr0.primary_path if tr0 else ''}",
+        ]
+        proteome_fa = str(
+            extra.get("reference_proteome_fasta_file")
+            or (site.references.proteome_fasta if site is not None else "")
+            or f"{case.genome}.translations.fa"
+        )
+        exacto_params: dict[str, Any] = {
+            "samples_tsv_file": str(samples_tsv),
+            "output_dir": str(step_out),
+            "reference_genome_fasta_file": case.genome_fasta or f"{case.genome}.fa",
+            "reference_gene_annotation_file": case.annotation_gtf or f"{case.genome}.gtf",
+            "reference_gene_annotation_source": str(extra.get("annotation_source") or "gencode"),
+            "reference_gene_annotation_assembly": "hg38" if case.genome.upper() == "GRCH38" else case.genome.lower(),
+            "reference_gene_annotation_version": str(extra.get("annotation_version") or "v45"),
+            "reference_proteome_fasta_file": proteome_fa,
+            "strategy": str(extra.get("strategy") or "longest_orf"),
+            "exacto": {
+                "minimap2_dna_args": "-ax map-ont --cs --eqx -Y -L --secondary=no"
+                if is_ont
+                else "-ax map-hifi --cs --eqx -Y -L --secondary=no",
+                "minimap2_rna_args": "-ax splice -uf --cs --eqx -Y -L --secondary=no"
+                if is_ont
+                else "-ax splice:hq -uf --cs --eqx -Y -L --secondary=no",
+                "rnabloom2_extra_args": "-chimera -lront" if is_ont else "-chimera -lrpb",
+                "call_somatic_dna_vars_extra_args": "--preset ont" if is_ont else "--preset pb",
+            },
+        }
+        launcher = str(extra.get("launcher") or "nexus").strip().lower()
+        if launcher == "nextflow":
+            cmd = [
+                "nextflow",
+                "run",
+                "peptide_prediction_exacto.nf",
+                "-profile",
+                eff_profile,
+                *nf_site_args,
+                "-params-file",
+                str(params_yaml),
+                "-resume",
+            ]
+            req_bins = ("nextflow",)
+        else:
+            cmd = [
+                "nexus",
+                "run",
+                "--nf-workflow",
+                "peptide_prediction_exacto.nf",
+                "-profile",
+                eff_profile,
+                *nf_site_args,
+                "-params-file",
+                str(params_yaml),
+            ]
+            req_bins = ("nexus", "nextflow")
+        proteoforms_tsv = str(step_out / f"{label}_antigen_prediction_proteoform_list.tsv")
+        proteoforms_fa = str(step_out / f"{label}_exacto_proteoforms.fasta")
+        return BuiltCommand(
+            command=tuple(cmd),
+            shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
+            outputs={
+                "exacto_tsv": proteoforms_tsv,
+                "exacto_fasta": proteoforms_fa,
+                "orf_fragments": proteoforms_tsv,
+                "tsa_output": proteoforms_tsv,
+            },
+            generated_files={
+                f"configs/{samples_tsv.name}": "\n".join(rows) + "\n",
+                f"configs/{params_yaml.name}": yaml.safe_dump(exacto_params, sort_keys=False),
+                **nf_site_files,
+            },
+            required_binaries=req_bins,
+        )
+
+    # --- nextNEOpi (Nextflow, hardened 50 GB config built-in + optional site google-batch/slurm overlay) ---
     if pid == "nextneopi":
         from .prep import NEXTNEOPI_50GB_CONFIG
 
@@ -538,15 +1093,18 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "1.5.0"),
             "-profile",
-            profile,
+            eff_profile,
             "-c",
             str(extra.get("config") or hardened_cfg),
+            *nf_site_args,
             "--batchFile",
             str(batch_csv),
             "--outputDir",
             str(step_out),
             "-resume",
         ]
+        if site is not None and site.references.vep_cache:
+            cmd.extend(["--vep_cache", site.references.vep_cache])
         return BuiltCommand(
             command=tuple(cmd),
             shell_lines=(
@@ -563,8 +1121,13 @@ def build_stage1_command(
             generated_files={
                 f"configs/{batch_csv.name}": "\n".join(rows) + "\n",
                 f"configs/{hardened_cfg.name}": NEXTNEOPI_50GB_CONFIG,
+                **nf_site_files,
             },
-            required_binaries=("nextflow", "singularity" if profile == "singularity" else "docker"),
+            required_binaries=(
+                ("nextflow",)
+                if site is not None and site.effective_nextflow_executor() in {"google-batch", "slurm"}
+                else ("nextflow", "singularity" if eff_profile == "singularity" else "docker")
+            ),
         )
 
     # --- nf-core/oncoanalyser (Hartwig WiGiTS + NEO) ---
@@ -592,7 +1155,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "3.0.1"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--mode",
             mode,
             "--genome",
@@ -603,6 +1167,8 @@ def build_stage1_command(
             str(step_out),
             "-resume",
         ]
+        if site is not None and site.references.hmf_bundle:
+            cmd.extend(["--ref_data_hmf_data_path", site.references.hmf_bundle])
         group_dir = step_out / label
         return BuiltCommand(
             command=tuple(cmd),
@@ -614,7 +1180,7 @@ def build_stage1_command(
                 "hla_file": str(group_dir / "lilac" / f"{label}.lilac.tsv"),
                 "tsa_output": str(group_dir),
             },
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -635,7 +1201,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "3.5.0"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--genome",
@@ -646,6 +1213,8 @@ def build_stage1_command(
             str(step_out),
             "-resume",
         ]
+        if site is not None and site.references.vep_cache:
+            cmd.extend(["--vep_cache", site.references.vep_cache])
         return BuiltCommand(
             command=tuple(cmd),
             outputs={
@@ -655,7 +1224,7 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / "variant_calling" / "manta" / f"{label}.manta.somatic_sv.vcf.gz"),
                 "tumor_dna_bam": str(step_out / "preprocessing" / "recalibrated" / f"{label}.recal.cram"),
             },
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -681,7 +1250,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--outdir",
@@ -694,6 +1264,8 @@ def build_stage1_command(
             cmd.extend(["--platform", "nanopore" if "ONT" in sequencing else "illumina"])
             if extra.get("protocol"):
                 cmd.extend(["--protocol", str(extra["protocol"])])
+        if pid == "nf-core/rnaseq" and site is not None and site.references.star_index:
+            cmd.extend(["--star_index", site.references.star_index])
         if pid == "nf-core/rnafusion":
             cmd.extend(["--arriba", "--starfusion"])
         outputs = {"tumor_rna_bam": str(step_out / "star_salmon" / f"{label}_rna_1.markdup.sorted.bam")}
@@ -717,7 +1289,7 @@ def build_stage1_command(
         return BuiltCommand(
             command=tuple(cmd),
             outputs=outputs,
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -732,17 +1304,25 @@ def build_stage1_command(
             "Mutect2.ref_fasta": case.genome_fasta or f"{case.genome}.fa",
             "Mutect2.gatk_docker": spec.container_image or "broadinstitute/gatk:latest",
         }
-        runner_bin = str(extra.get("wdl_runner") or "miniwdl")
         wdl_file = str(extra.get("wdl_path") or "mutect2.wdl")
-        if runner_bin == "cromwell":
-            cmd = ["cromwell", "run", wdl_file, "-i", str(inputs_path)]
-        else:
-            cmd = ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)]
+        cmd, wdl_files, wdl_bins = wdl_command_for_site(
+            wdl_file,
+            inputs_path,
+            step_out,
+            out_dir,
+            site=site,
+            sample_id=case.sample_id,
+            experiment_name=experiment_name,
+            wdl_runner_override=str(extra.get("wdl_runner") or ""),
+        )
         return BuiltCommand(
             command=tuple(cmd),
             outputs={"somatic_vcf": str(step_out / f"{label}.mutect2.filtered.vcf.gz")},
-            generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
-            required_binaries=(runner_bin,),
+            generated_files={
+                f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n",
+                **wdl_files,
+            },
+            required_binaries=wdl_bins,
         )
 
     # --- nf-core/pacsomatic ---
@@ -760,7 +1340,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "dev"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--outdir",
@@ -777,7 +1358,7 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / "severus" / f"{label}.severus_somatic.vcf.gz"),
                 "tumor_dna_bam": str(step_out / "hiphase" / f"{label}_tumor.haplotagged.bam"),
             },
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -797,7 +1378,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "1.0.0"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--genome",
@@ -814,7 +1396,7 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / "sv" / f"{label}.somatic_sv.vcf.gz"),
                 "tumor_dna_bam": str(step_out / "alignments" / f"{label}_tumor.haplotagged.bam"),
             },
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -827,7 +1409,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "v1.4.0"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--bam_tumor",
             td0.primary_path if td0 else "",
             "--bam_normal",
@@ -847,6 +1430,7 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / f"{label}.wf-somatic-sv.vcf.gz"),
                 "tumor_dna_bam": td0.bam if (td0 and td0.bam) else str(step_out / f"{label}.tumor.bam"),
             },
+            generated_files=dict(nf_site_files),
             required_binaries=("nextflow",),
         )
 
@@ -859,7 +1443,8 @@ def build_stage1_command(
             "-r",
             str(extra.get("version") or spec.default_version or "v1.6.1"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--fastq",
             tr0.primary_path if tr0 else "",
             "--ref_genome",
@@ -877,10 +1462,11 @@ def build_stage1_command(
                 "splice_tsv": str(step_out / f"{label}.bambu_transcripts.tsv"),
                 "expression_tsv": str(step_out / f"{label}.gene_counts.tsv"),
             },
+            generated_files=dict(nf_site_files),
             required_binaries=("nextflow",),
         )
 
-    # --- PacBio HiFi-somatic-WDL ---
+    # --- PacBio HiFi-somatic-WDL (Cromwell GCPBATCH or miniwdl fallback) ---
     if pid == "hifi-somatic-wdl":
         inputs_path = cfg_dir / f"{step_id}_hifi_somatic.json"
         wdl_inputs = {
@@ -890,7 +1476,16 @@ def build_stage1_command(
             "hifi_somatic.ref_fasta": case.genome_fasta or f"{case.genome}.fa",
         }
         wdl_file = str(extra.get("wdl_path") or "hifi_somatic.wdl")
-        cmd = ["miniwdl", "run", wdl_file, "-i", str(inputs_path), "-d", str(step_out)]
+        cmd, wdl_files, wdl_bins = wdl_command_for_site(
+            wdl_file,
+            inputs_path,
+            step_out,
+            out_dir,
+            site=site,
+            sample_id=case.sample_id,
+            experiment_name=experiment_name,
+            wdl_runner_override=str(extra.get("wdl_runner") or ""),
+        )
         return BuiltCommand(
             command=tuple(cmd),
             outputs={
@@ -899,8 +1494,11 @@ def build_stage1_command(
                 "sv_vcf": str(step_out / f"{label}.severus.vcf.gz"),
                 "tumor_dna_bam": str(step_out / f"{label}.tumor.haplotagged.bam"),
             },
-            generated_files={f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n"},
-            required_binaries=("miniwdl",),
+            generated_files={
+                f"configs/{inputs_path.name}": json.dumps(wdl_inputs, indent=2) + "\n",
+                **wdl_files,
+            },
+            required_binaries=wdl_bins,
         )
 
     # --- Snakemake genomics / end-to-end pipelines ---
@@ -918,13 +1516,15 @@ def build_stage1_command(
             "hla_alleles": list(case.hla_alleles),
             "outdir": str(step_out),
         }
+        smk_site = snakemake_site_args(site)
         cmd = [
             "snakemake",
             "--cores",
             str(spec.resources.cpus),
+            *smk_site,
             "--use-conda",
-            "--use-singularity" if profile == "singularity" else "--sdm",
-            *(["conda"] if profile != "singularity" else []),
+            "--use-singularity" if eff_profile == "singularity" else "--sdm",
+            *(["conda"] if eff_profile != "singularity" else []),
             "--configfile",
             str(cfg_path),
             "--directory",
@@ -963,7 +1563,8 @@ def build_stage1_command(
             "run",
             "bioinfo-pf-curie/nf-neoant",
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--genome",
@@ -981,7 +1582,7 @@ def build_stage1_command(
                 "tsa_output": str(step_out / "pvactools" / f"{label}.MHC_Class_I.fa"),
                 "metadata_file": str(step_out / "pvactools" / f"{label}.MHC_Class_I.all_epitopes.tsv"),
             },
-            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_csv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -1036,6 +1637,8 @@ def build_stage2_orf_command(
     profile: str = "singularity",
     cancer_type: str = "",
     params: Mapping[str, Any] | None = None,
+    site: SiteConfig | None = None,
+    experiment_name: str = "",
 ) -> BuiltCommand:
     """Build Stage-2 ORF/proteoform command (``varcode``, ``varcode+oncoref``, ``isovar``, ``exacto``, ``mopepgen``, ``ipepgen``)."""
     extra = dict(params or {})
@@ -1045,6 +1648,12 @@ def build_stage2_orf_command(
     effective_cancer = cancer_type or case.cancer_type
     germ_vcf = artifacts.get("germline_vcf") or case.germline_vcf
     cram_ref = artifacts.get("cram_reference") or case.cram_reference
+    eff_profile = site.effective_container_profile(fallback=profile) if site is not None else profile
+    py_env = (
+        {"PYENSEMBL_CACHE_DIR": site.references.ensembl_cache}
+        if site is not None and site.references.ensembl_cache
+        else {}
+    )
 
     if pid == "varcode":
         frag_tsv = str(step_out / f"{label}_varcode_fragments.tsv")
@@ -1068,6 +1677,7 @@ def build_stage2_orf_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"orf_fragments": frag_tsv, "tsa_output": frag_tsv},
+            env=py_env,
             required_binaries=("topiary",),
         )
 
@@ -1093,6 +1703,7 @@ def build_stage2_orf_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"orf_fragments": frag_tsv, "tsa_output": frag_tsv},
+            env=py_env,
             required_binaries=("topiary",),
         )
 
@@ -1125,6 +1736,7 @@ def build_stage2_orf_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"isovar_csv": isovar_csv, "tsa_output": isovar_csv},
+            env=py_env,
             required_binaries=("isovar",),
         )
 
@@ -1137,7 +1749,13 @@ def build_stage2_orf_command(
         proteoforms_fa = str(step_out / f"{label}.proteoforms.fa")
         gtf = case.annotation_gtf or f"{case.genome}.gtf"
         fasta = case.genome_fasta or f"{case.genome}.fa"
-        use_docker = profile == "docker"
+        in_remote_container = site is not None and site.provider in {"gcp", "aws", "brev", "modal", "colab"}
+        use_docker = bool(
+            extra.get(
+                "use_docker",
+                eff_profile == "docker" and not extra.get("native_exacto") and not in_remote_container,
+            )
+        )
         prefix = (
             ["docker", "run", "--rm", "-v", f"{out_dir}:{out_dir}", spec.container_image or "ajslee/exacto:latest"]
             if use_docker
@@ -1149,6 +1767,8 @@ def build_stage2_orf_command(
             "call-rna-transcript-vars",
             "--bam-file",
             rna_bam,
+            "--reference-genome-fasta-file",
+            fasta,
             "--reference-gene-annotation-file",
             gtf,
             "--output-tsv-file",
@@ -1259,6 +1879,8 @@ def build_stage3_epitope_command(
     genomics: str = "",
     profile: str = "singularity",
     params: Mapping[str, Any] | None = None,
+    site: SiteConfig | None = None,
+    experiment_name: str = "",
 ) -> BuiltCommand:
     """Build Stage-3 epitope selection command (``topiary``, ``vaxrank``, ``pvactools``, ``nf-core/epitopeprediction``, ``scanneo2``, ``snaf``, …)."""
     extra = dict(params or {})
@@ -1272,6 +1894,15 @@ def build_stage3_epitope_command(
     germ_vcf = artifacts.get("germline_vcf") or case.germline_vcf
     cram_ref = artifacts.get("cram_reference") or case.cram_reference
     orf_low = orf_method.strip().lower()
+    eff_profile = site.effective_container_profile(fallback=profile) if site is not None else profile
+    nf_site_args, nf_site_files = nextflow_site_args(
+        site, out_dir, sample_id=case.sample_id, experiment_name=experiment_name
+    )
+    py_env = (
+        {"PYENSEMBL_CACHE_DIR": site.references.ensembl_cache}
+        if site is not None and site.references.ensembl_cache
+        else {}
+    )
 
     # --- Topiary (varcode, varcode+oncoref, isovar [+SV/ncORF], OR external Exacto/LENS/pVACseq) ---
     if pid == "topiary":
@@ -1411,8 +2042,9 @@ def build_stage3_epitope_command(
         if orf_low in {"varcode+oncoref", "oncoref"} and effective_cancer:
             stamp_common.extend(["--kv", f"cancer_type={effective_cancer}"])
 
+        py_bin = "python3" if (site is not None and site.provider != "local") else sys.executable
         stamp_frag_cmd = [
-            sys.executable,
+            py_bin,
             "-m",
             "tsarun.prep",
             "stamp-provenance-header",
@@ -1433,7 +2065,7 @@ def build_stage3_epitope_command(
         }
         if emit_predictions_csv:
             stamp_pred_cmd = [
-                sys.executable,
+                py_bin,
                 "-m",
                 "tsarun.prep",
                 "stamp-provenance-header",
@@ -1450,6 +2082,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=tuple(shell_lines_list),
             outputs=outputs_map,
+            env=py_env,
             required_binaries=("topiary",),
         )
 
@@ -1485,6 +2118,7 @@ def build_stage3_epitope_command(
             command=tuple(cmd),
             shell_lines=(f"mkdir -p {shlex.quote(str(step_out))}", shlex.join(cmd)),
             outputs={"tsa_output": vax_csv, "isovar_csv": iso_csv},
+            env=py_env,
             required_binaries=("vaxrank",),
         )
 
@@ -1505,10 +2139,14 @@ def build_stage3_epitope_command(
             "-t",
             str(spec.resources.cpus),
         ]
-        if profile == "singularity":
+        in_remote_container = site is not None and site.provider in {"gcp", "aws", "brev", "modal", "colab"}
+        if in_remote_container and not extra.get("use_docker"):
+            cmd = inner
+            req_bins: tuple[str, ...] = ("pvacseq",)
+        elif eff_profile == "singularity":
             cmd = ["singularity", "exec", f"docker://{image}", *inner]
-            req_bins: tuple[str, ...] = ("singularity",)
-        elif profile == "docker":
+            req_bins = ("singularity",)
+        elif eff_profile == "docker":
             cmd = ["docker", "run", "--rm", "-v", f"{out_dir}:{out_dir}", image, *inner]
             req_bins = ("docker",)
         else:
@@ -1553,9 +2191,10 @@ def build_stage3_epitope_command(
             "-r",
             str(extra.get("version") or spec.default_version or "3.1.1"),
             "-profile",
-            profile,
+            eff_profile,
             "-c",
             str(nf_cfg),
+            *nf_site_args,
             "--input",
             str(sheet_csv),
             "--outdir",
@@ -1580,8 +2219,13 @@ def build_stage3_epitope_command(
             generated_files={
                 f"configs/{sheet_csv.name}": "\n".join(rows) + "\n",
                 f"configs/{nf_cfg.name}": cfg_txt,
+                **nf_site_files,
             },
-            required_binaries=("nextflow", "docker" if profile == "docker" else "singularity"),
+            required_binaries=(
+                ("nextflow",)
+                if site is not None and site.effective_nextflow_executor() in {"google-batch", "slurm"}
+                else ("nextflow", "docker" if eff_profile == "docker" else "singularity")
+            ),
         )
 
     # --- ScanNeo2 (Snakemake, all 5 tracks + optional custom VCF) ---
@@ -1600,6 +2244,7 @@ def build_stage3_epitope_command(
             "snakemake",
             "--cores",
             str(spec.resources.cpus),
+            *snakemake_site_args(site),
             "--configfile",
             str(cfg_path),
             "--directory",
@@ -1690,7 +2335,8 @@ def build_stage3_epitope_command(
             "run",
             "mskcc/NeoQual-nf",
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--vcf",
             artifacts.get("somatic_vcf", ""),
             "--hla",
@@ -1702,6 +2348,7 @@ def build_stage3_epitope_command(
         return BuiltCommand(
             command=tuple(cmd),
             outputs={"tsa_output": str(step_out / f"{label}.neoqual.fa")},
+            generated_files=dict(nf_site_files),
             required_binaries=("nextflow",),
         )
 
@@ -1790,12 +2437,18 @@ def build_immunopeptidomics_command(
     out_dir: Path,
     profile: str = "singularity",
     params: Mapping[str, Any] | None = None,
+    site: SiteConfig | None = None,
+    experiment_name: str = "",
 ) -> BuiltCommand:
     """Build Stage-5 immunopeptidomics MS search command (``nf-core/mhcquant`` or headless ``fragpipe``)."""
     extra = dict(params or {})
     step_out = out_dir / "runs" / step_id
     cfg_dir = out_dir / "configs"
     pid = spec.id
+    eff_profile = site.effective_container_profile(fallback=profile) if site is not None else profile
+    nf_site_args, nf_site_files = nextflow_site_args(
+        site, out_dir, sample_id=case.sample_id, experiment_name=experiment_name
+    )
 
     if pid == "nf-core/mhcquant":
         sheet_tsv = cfg_dir / f"{step_id}_mhcquant.tsv"
@@ -1809,7 +2462,8 @@ def build_immunopeptidomics_command(
             "-r",
             str(extra.get("version") or spec.default_version or "3.3.0"),
             "-profile",
-            profile,
+            eff_profile,
+            *nf_site_args,
             "--input",
             str(sheet_tsv),
             "--fasta",
@@ -1824,7 +2478,7 @@ def build_immunopeptidomics_command(
                 "ms_results": str(step_out),
                 "ms_peptides_tsv": str(step_out / "peptides" / f"{case.sample_id}.tsv"),
             },
-            generated_files={f"configs/{sheet_tsv.name}": "\n".join(rows) + "\n"},
+            generated_files={f"configs/{sheet_tsv.name}": "\n".join(rows) + "\n", **nf_site_files},
             required_binaries=("nextflow",),
         )
 
@@ -1847,7 +2501,7 @@ def build_immunopeptidomics_command(
             "--ram",
             str(spec.resources.memory_gb),
         ]
-        if profile == "docker":
+        if eff_profile == "docker":
             cmd = [
                 "docker",
                 "run",
@@ -1884,6 +2538,7 @@ def build_tsamerge_command(
     out_dir: Path,
     preset: str = "mutant-only",
     extra_args: Sequence[str] = (),
+    site: SiteConfig | None = None,
 ) -> BuiltCommand:
     """Build the Stage-4 ``tsamerge merge --runs ...`` + ``compare-runs`` finalization command."""
     merge_out = out_dir / "tsamerge"
@@ -1964,6 +2619,11 @@ def build_tsamerge_command(
     }
     if exp.tsamerge_pdf_report:
         outputs["pdf_report"] = str(merge_out / f"{case.sample_id}_report.pdf")
+    py_env = (
+        {"PYENSEMBL_CACHE_DIR": site.references.ensembl_cache}
+        if site is not None and site.references.ensembl_cache
+        else {}
+    )
     return BuiltCommand(
         command=tuple(cmd),
         shell_lines=(
@@ -1972,6 +2632,7 @@ def build_tsamerge_command(
             shlex.join(compare_cmd),
         ),
         outputs=outputs,
+        env=py_env,
         required_binaries=("tsamerge",),
     )
 
@@ -1984,6 +2645,7 @@ def build_verify_ms_command(
     out_dir: Path,
     ms_sheet: str = "",
     exact_il: bool = False,
+    site: SiteConfig | None = None,
 ) -> BuiltCommand:
     """Build Stage-5 ``tsamerge verify-ms`` + ``compare-runs`` post-MS mutant verification & run attribution."""
     verify_dir = out_dir / "verify_ms"
@@ -2019,6 +2681,11 @@ def build_verify_ms_command(
         "--output-dir",
         str(attrib_dir),
     ]
+    py_env = (
+        {"PYENSEMBL_CACHE_DIR": site.references.ensembl_cache}
+        if site is not None and site.references.ensembl_cache
+        else {}
+    )
     return BuiltCommand(
         command=tuple(verify_cmd),
         shell_lines=(
@@ -2035,6 +2702,7 @@ def build_verify_ms_command(
             "run_attribution_dir": str(attrib_dir),
             "run_attribution_summary_tsv": str(attrib_dir / "run_comparison_summary.tsv"),
         },
+        env=py_env,
         required_binaries=("tsamerge",),
     )
 

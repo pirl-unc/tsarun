@@ -1,0 +1,66 @@
+# COLO829 multi-modality cloud manifest (Illumina WGS/RNA + PacBio HiFi WGS/Kinnex RNA on GCS)
+# Designed to pair with examples/colo829/experiment_colo829_cloud.yaml and --site examples/sites/gcp.yaml.
+sample_id: COLO829
+cancer_type: SKCM
+genome: GRCh38
+ensembl_release: 115
+ensembl_releases: [87, 107, 110, 115]
+hla_alleles:
+  - HLA-A*01:01
+  - HLA-B*08:01
+  - HLA-B*40:02
+  - HLA-C*03:04
+  - HLA-C*07:06
+
+timepoints:
+  T0:
+    sample_name: COLO829
+    datasets:
+      - sequencing: ILMN
+        role: tumor_dna
+        assay: WGS
+        data_source: ENA_PRJNA1134786
+        source_kind: raw_reads
+        sample_label: COLO829_ilmn_wgs
+        reads_1: gs://pirl-omics-benchmarks/samples/COLO829/illumina/COLO829_tumor_wgs_R1.fastq.gz
+        reads_2: gs://pirl-omics-benchmarks/samples/COLO829/illumina/COLO829_tumor_wgs_R2.fastq.gz
+      - sequencing: ILMN
+        role: normal_dna
+        assay: WGS
+        data_source: ENA_PRJNA1134786
+        source_kind: raw_reads
+        sample_label: COLO829BL_ilmn_wgs
+        reads_1: gs://pirl-omics-benchmarks/samples/COLO829/illumina/COLO829BL_normal_wgs_R1.fastq.gz
+        reads_2: gs://pirl-omics-benchmarks/samples/COLO829/illumina/COLO829BL_normal_wgs_R2.fastq.gz
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        data_source: CCLE_SRR8615617
+        source_kind: raw_reads
+        sample_label: COLO829_ilmn_rna
+        reads_1: gs://pirl-omics-benchmarks/samples/COLO829/illumina/SRR8615617_1.fastq.gz
+        reads_2: gs://pirl-omics-benchmarks/samples/COLO829/illumina/SRR8615617_2.fastq.gz
+      - sequencing: PacBio
+        role: tumor_dna
+        assay: WGS
+        data_source: PacBio_Revio_HiFi
+        source_kind: aligned_reads
+        sample_label: COLO829_hifi_wgs
+        bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241015_223111_s2.hifi_reads.bc2025.bam
+        bai: gs://igi-cell-line-genomics/homo_sapiens/COLO829/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241015_223111_s2.hifi_reads.bc2025.bam.bai
+      - sequencing: PacBio
+        role: normal_dna
+        assay: WGS
+        data_source: PacBio_Revio_HiFi
+        source_kind: aligned_reads
+        sample_label: COLO829BL_hifi_wgs
+        bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829BL/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241016_003403_s3.hifi_reads.bc2027.bam
+        bai: gs://igi-cell-line-genomics/homo_sapiens/COLO829BL/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241016_003403_s3.hifi_reads.bc2027.bam.bai
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: Kinnex
+        data_source: SMaHT_UW_Kinnex
+        source_kind: aligned_reads
+        sample_label: COLO829_kinnex_rna
+        bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829/smaht_uw/aligned/GRCh38/rna/pacbio_kinnex__pbmm2_1.13_pigeon_1.3/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI23EHXSO-pbmm2_1.13.0_GRCh38_flnc.aligned.sorted.bam
+        bai: gs://igi-cell-line-genomics/homo_sapiens/COLO829/smaht_uw/aligned/GRCh38/rna/pacbio_kinnex__pbmm2_1.13_pigeon_1.3/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI23EHXSO-pbmm2_1.13.0_GRCh38_flnc.aligned.sorted.bam.bai

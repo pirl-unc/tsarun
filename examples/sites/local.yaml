@@ -1,0 +1,13 @@
+# Local workstation site profile for tsarun
+name: local-workstation
+provider: local
+spot: false
+max_parallel: 2
+container_profile: docker
+scratch_dir: /tmp/tsarun_work
+
+executors:
+  nextflow: local
+  wdl: miniwdl
+  snakemake: local
+  cwl: cwltool
