@@ -1237,6 +1237,11 @@ class _PlanBuilder:
             if orf_spec is not None
             else (epi_spec.default_orf_method or orf_raw or "varcode")
         )
+        eff_topiary_mode = (
+            str(track.params.get("output_mode") or self.experiment.topiary_output_mode or "fragments").strip().lower()
+            if epi_spec.id == "topiary"
+            else "fragments"
+        )
         s3_id = _slug(f"s3_{origin_slug}_{orf_label}_{epi_spec.id}_{format_plus(tps)}_{format_plus(seq)}")
         if track.run_id and s3_id in self.steps:
             s3_id = _slug(f"s3_{track.run_id}")
@@ -1250,6 +1255,7 @@ class _PlanBuilder:
             out_dir=self.out_dir,
             orf_method=orf_label,
             mhc_predictor=mhc_pred,
+            topiary_output_mode=eff_topiary_mode,
             cancer_type=cancer_type,
             data_source=resolved_src,
             genomics=gen_display,
@@ -1284,28 +1290,40 @@ class _PlanBuilder:
                 notes=epi_spec.notes,
             )
         )
+        eff_epi_display = (
+            "tsamerge"
+            if (epi_spec.id == "topiary" and eff_topiary_mode == "fragments_only")
+            else epi_spec.display_name
+        )
+        eff_tsa_fmt = (
+            "topiary_predictions"
+            if (epi_spec.id == "topiary" and eff_topiary_mode == "predictions")
+            else epi_spec.tsamerge_format
+        )
         run_id = track.run_id or format_run_id(
             genomics=gen_display,
             data_source=resolved_src,
             orf_method=orf_label,
-            epitope_method=epi_spec.display_name,
+            epitope_method=eff_epi_display,
             sequencing=seq,
             timepoints=tps,
         )
-        if epi_spec.tsamerge_format and stage3_step.outputs.get("tsa_output"):
+        if eff_tsa_fmt and stage3_step.outputs.get("tsa_output"):
             meta: dict[str, str] = {"pipeline_id": epi_spec.id, "engine": epi_spec.engine}
             if eff_source_kind:
                 meta["source_kind"] = eff_source_kind
             if epi_spec.id == "topiary":
-                eff_meta_pred = mhc_pred
-                if (
-                    orf_label.strip().lower() == "lens"
-                    and str(track.params.get("external_policy") or "rescore") == "rescore"
-                    and mhc_pred.strip().lower() == "mhcflurry"
-                    and not track.params.get("allow_flank_predictor")
-                ):
-                    eff_meta_pred = "mhcflurry-affinity"
-                meta["mhc_predictor"] = eff_meta_pred
+                meta["topiary_output_mode"] = eff_topiary_mode
+                if eff_topiary_mode != "fragments_only":
+                    eff_meta_pred = mhc_pred
+                    if (
+                        orf_label.strip().lower() == "lens"
+                        and str(track.params.get("external_policy") or "rescore") == "rescore"
+                        and mhc_pred.strip().lower() == "mhcflurry"
+                        and not track.params.get("allow_flank_predictor")
+                    ):
+                        eff_meta_pred = "mhcflurry-affinity"
+                    meta["mhc_predictor"] = eff_meta_pred
             if classify_sequencing_modality(seq) != "unspecified":
                 meta["sequencing_modality"] = classify_sequencing_modality(seq)
             min_gene_expr: float | None = None
@@ -1326,8 +1344,8 @@ class _PlanBuilder:
                     data_source=resolved_src,
                     genomics=gen_display,
                     orf_method=orf_label,
-                    epitope_method=epi_spec.display_name,
-                    format=epi_spec.tsamerge_format,
+                    epitope_method=eff_epi_display,
+                    format=eff_tsa_fmt,
                     file=stage3_step.outputs["tsa_output"],
                     metadata_file=stage3_step.outputs.get("metadata_file", ""),
                     cancer_type=cancer_type if orf_label.lower() == "varcode+oncoref" else "",
@@ -1450,6 +1468,8 @@ class _PlanBuilder:
             for r in self.tsa_runs:
                 if r.precomputed:
                     merge_inputs[f"pre_{r.run_id}"] = r.file
+                else:
+                    merge_inputs[f"run_{r.run_id}"] = r.file
             self._add_step(
                 PlannedStep(
                     step_id=tsamerge_sid,

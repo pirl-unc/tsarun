@@ -478,3 +478,93 @@ def test_varcode_single_isoform_default_and_oncoref_min_gene_expression(tmp_path
     assert m_by_id["oc_default"]["min_gene_expression"] == 1.0
     assert m_by_id["oc_5tpm"]["min_gene_expression"] == 5.0
     assert "min_gene_expression" not in m_by_id["oc_unfiltered"]
+
+
+def test_topiary_output_modes_and_tsamerge_keep_all_peptides(tmp_path: Path) -> None:
+    case = PatientCase.from_dict(
+        {
+            "sample_id": "PT_MODES",
+            "cancer_type": "SKCM",
+            "hla_alleles": ["HLA-A*01:01"],
+            "timepoints": {
+                "T0": {
+                    "artifacts": [
+                        {
+                            "data_source": "SMaHT_DAC_truthset",
+                            "source_kind": "truthset",
+                            "genomics_pipeline": "",
+                            "sequencing": ["ILMN"],
+                            "somatic_vcf": "/data/somatic.vcf",
+                            "lens_report": "/data/lens.tsv",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+
+    # 1. fragments_only mode skips redundant Stage-3 MHC predictor & emits epitope_method=tsamerge
+    exp_frag_only = ExperimentSpec.from_dict(
+        {
+            "name": "frag_only",
+            "topiary": {"output_mode": "fragments_only"},
+            "tracks": [
+                {
+                    "run_id": "vc_frag_only",
+                    "data_source": "SMaHT_DAC_truthset",
+                    "orf_method": "varcode",
+                    "epitope_method": "topiary",
+                    "sequencing": ["ILMN"],
+                    "timepoints": ["T0"],
+                },
+                {
+                    "run_id": "lens_frag_only",
+                    "data_source": "SMaHT_DAC_truthset",
+                    "orf_method": "lens",
+                    "epitope_method": "topiary",
+                    "sequencing": ["ILMN"],
+                    "timepoints": ["T0"],
+                },
+            ],
+        }
+    )
+    plan_fo = plan_experiment(case, exp_frag_only, out_dir=tmp_path / "fo")
+    fo_runs = {r.run_id: r for r in plan_fo.tsa_runs}
+    fo_steps = plan_fo.step_map()
+    assert "--predictor" not in fo_steps[fo_runs["vc_frag_only"].step_id].command
+    assert "--output-csv" not in fo_steps[fo_runs["vc_frag_only"].step_id].command
+    assert fo_runs["vc_frag_only"].format == "topiary_fragments"
+    assert fo_runs["vc_frag_only"].epitope_method == "tsamerge"
+    assert "epitope_method=tsamerge" in fo_steps[fo_runs["vc_frag_only"].step_id].shell_command
+    assert "--external-policy" in fo_steps[fo_runs["lens_frag_only"].step_id].command
+    assert "keep" in fo_steps[fo_runs["lens_frag_only"].step_id].command
+    assert "--predictor" not in fo_steps[fo_runs["lens_frag_only"].step_id].command
+
+    # 2. predictions mode feeds topiary_predictions CSV.gz + keep_all_peptides preserves per-pipeline selections
+    exp_preds = ExperimentSpec.from_dict(
+        {
+            "name": "head_to_head",
+            "topiary": {"output_mode": "predictions"},
+            "tsamerge": {"keep_all_peptides": True, "strict_provenance": True},
+            "tracks": [
+                {
+                    "run_id": "vc_preds",
+                    "data_source": "SMaHT_DAC_truthset",
+                    "orf_method": "varcode",
+                    "epitope_method": "topiary",
+                    "sequencing": ["ILMN"],
+                    "timepoints": ["T0"],
+                }
+            ],
+        }
+    )
+    plan_pr = plan_experiment(case, exp_preds, out_dir=tmp_path / "pr")
+    pr_run = plan_pr.tsa_runs[0]
+    pr_step = plan_pr.step_map()[pr_run.step_id]
+    assert pr_run.format == "topiary_predictions"
+    assert pr_run.file.endswith("_topiary_predictions.csv.gz")
+    assert pr_run.epitope_method == "Topiary"
+    assert "--predictor" in pr_step.command
+    merge_step = plan_pr.step_map()[plan_pr.tsamerge_step_id]
+    assert "--keep-all-peptides" in merge_step.command
+    assert f"run_{pr_run.run_id}" in merge_step.input_files
