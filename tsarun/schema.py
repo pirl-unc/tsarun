@@ -447,6 +447,7 @@ class PrecomputedTSARun:
     expression_source: str = ""
     min_rna_depth: float | None = None
     min_rna_vaf: float | None = None
+    min_gene_expression: float | None = None
     include_unfiltered: bool | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
@@ -482,6 +483,7 @@ class PrecomputedTSARun:
             expression_source=str(data.get("expression_source") or ""),
             min_rna_depth=_optional_float(data.get("min_rna_depth")),
             min_rna_vaf=_optional_float(data.get("min_rna_vaf")),
+            min_gene_expression=_optional_float(data.get("min_gene_expression")),
             include_unfiltered=bool(inc_raw) if inc_raw is not None else None,
             metadata={str(k): str(v) for k, v in meta.items()} if isinstance(meta, Mapping) else {},
         )
@@ -512,6 +514,8 @@ class PrecomputedTSARun:
             out["min_rna_depth"] = self.min_rna_depth
         if self.min_rna_vaf is not None:
             out["min_rna_vaf"] = self.min_rna_vaf
+        if self.min_gene_expression is not None:
+            out["min_gene_expression"] = self.min_gene_expression
         if self.include_unfiltered is not None:
             out["include_unfiltered"] = self.include_unfiltered
         if self.metadata:

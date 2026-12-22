@@ -1372,7 +1372,7 @@ def build_stage3_epitope_command(
                 cmd.extend(["--vcf", artifacts["somatic_vcf"]])
             if germ_vcf and extra.get("use_germline_vcf", True):
                 cmd.extend(["--germline-vcf", germ_vcf])
-            if extra.get("all_isoforms", True):
+            if extra.get("all_isoforms", False):
                 cmd.append("--all-isoforms")
 
         # Stamp exact installed Topiary version + structured provenance headers on emitted tables

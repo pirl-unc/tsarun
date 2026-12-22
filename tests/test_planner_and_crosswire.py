@@ -123,7 +123,7 @@ def test_topiary_three_orf_modes_and_exacto_cross_wiring(tmp_path: Path) -> None
     by_orf = {r.orf_method: step_by_id[r.step_id] for r in plan.tsa_runs}
     assert set(by_orf) == {"varcode", "varcode+oncoref", "isovar", "Exacto"}
 
-    assert "--all-isoforms" in by_orf["varcode"].command
+    assert "--all-isoforms" not in by_orf["varcode"].command
     assert "--cancer-type" not in by_orf["varcode"].command
     assert "--bam" not in by_orf["varcode"].command
 
@@ -427,3 +427,54 @@ def test_colo829_and_hcc1395_examples_plan_cleanly(tmp_path: Path) -> None:
         assert any(s.pipeline_id == "sanitize-lens-for-topiary" for s in plan.steps)
         assert any(s.pipeline_id == "tsamerge-verify-ms" for s in plan.steps)
         assert "--strict-provenance" in plan.step_map()[plan.tsamerge_step_id].command
+
+
+def test_varcode_single_isoform_default_and_oncoref_min_gene_expression(tmp_path: Path) -> None:
+    case = PatientCase.from_dict(
+        {
+            "sample_id": "PT_ISO",
+            "cancer_type": "SKCM",
+            "hla_alleles": ["HLA-A*01:01"],
+            "timepoints": {
+                "T0": {
+                    "artifacts": [
+                        {
+                            "data_source": "SMaHT_DAC_truthset",
+                            "source_kind": "truthset",
+                            "genomics_pipeline": "",
+                            "sequencing": ["ILMN"],
+                            "somatic_vcf": "/data/somatic.vcf",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+    exp = ExperimentSpec(
+        tracks=(
+            TrackSpec(run_id="vc_default", data_source="SMaHT_DAC_truthset", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",)),
+            TrackSpec(run_id="vc_all", data_source="SMaHT_DAC_truthset", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",), params={"all_isoforms": True}),
+            TrackSpec(run_id="oc_default", data_source="SMaHT_DAC_truthset", orf_method="varcode+oncoref", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",)),
+            TrackSpec(run_id="oc_5tpm", data_source="SMaHT_DAC_truthset", orf_method="varcode+oncoref", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",), params={"min_gene_expression": 5.0}),
+            TrackSpec(run_id="oc_unfiltered", data_source="SMaHT_DAC_truthset", orf_method="varcode+oncoref", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",), params={"min_gene_expression": None}),
+        ),
+        run_tsamerge=False,
+    )
+    plan = plan_experiment(case, exp, out_dir=tmp_path)
+    runs_by_id = {r.run_id: r for r in plan.tsa_runs}
+    steps = plan.step_map()
+
+    # varcode defaults to single highest-priority isoform (no --all-isoforms), opt-in enables it
+    assert "--all-isoforms" not in steps[runs_by_id["vc_default"].step_id].command
+    assert "--all-isoforms" in steps[runs_by_id["vc_all"].step_id].command
+    assert runs_by_id["vc_default"].min_gene_expression is None
+
+    # varcode+oncoref defaults to min_gene_expression=1.0 TPM, overridable to 5.0 or None
+    assert runs_by_id["oc_default"].min_gene_expression == 1.0
+    assert runs_by_id["oc_5tpm"].min_gene_expression == 5.0
+    assert runs_by_id["oc_unfiltered"].min_gene_expression is None
+    manifest = plan.to_tsamerge_manifest()
+    m_by_id = {r["run_id"]: r for r in manifest["runs"]}
+    assert m_by_id["oc_default"]["min_gene_expression"] == 1.0
+    assert m_by_id["oc_5tpm"]["min_gene_expression"] == 5.0
+    assert "min_gene_expression" not in m_by_id["oc_unfiltered"]

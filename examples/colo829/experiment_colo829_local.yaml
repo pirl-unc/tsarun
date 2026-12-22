@@ -34,7 +34,7 @@ immunopeptidomics:
   run_verify_ms: true
 
 tracks:
-  # 1. Varcode alone (DNA-only from SMaHT DAC COLO829 truthset VCF) -> Topiary
+  # 1. Varcode alone (DNA-only, single highest-priority isoform per mutation) -> Topiary
   - run_id: smaht_ilmn_varcode_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
@@ -49,7 +49,7 @@ tracks:
       only_novel_epitopes: true
       use_germline_vcf: false
 
-  # 2. Varcode + OncoRef representative melanoma (SKCM) bulk RNA -> Topiary
+  # 2. Varcode + OncoRef representative melanoma (SKCM) bulk RNA (>= 1.0 TPM) -> Topiary
   - run_id: smaht_ilmn_oncoref_topiary_t0
     timepoints: [T0]
     sequencing: [ILMN]
@@ -63,6 +63,7 @@ tracks:
       percentile_cutoff: 2.0
       only_novel_epitopes: true
       use_germline_vcf: false
+      min_gene_expression: 1.0
 
   # 3. Patient Illumina RNA (CCLE SRR8615617) via Isovar -> Topiary
   - run_id: smaht_ilmn_isovar_topiary_t0

@@ -58,6 +58,7 @@ TSAMERGE_MANIFEST_FIELDS: tuple[str, ...] = (
     "expression_source",
     "min_rna_depth",
     "min_rna_vaf",
+    "min_gene_expression",
     "include_unfiltered",
     "metadata_json",
 )
@@ -129,6 +130,7 @@ class PlannedTSARun:
     expression_source: str = ""
     min_rna_depth: float | None = None
     min_rna_vaf: float | None = None
+    min_gene_expression: float | None = None
     include_unfiltered: bool | None = None
     precomputed: bool = False
     metadata: dict[str, str] = field(default_factory=dict)
@@ -164,6 +166,8 @@ class PlannedTSARun:
             entry["min_rna_depth"] = self.min_rna_depth
         if self.min_rna_vaf is not None:
             entry["min_rna_vaf"] = self.min_rna_vaf
+        if self.min_gene_expression is not None:
+            entry["min_gene_expression"] = self.min_gene_expression
         if self.include_unfiltered is not None:
             entry["include_unfiltered"] = self.include_unfiltered
         if self.metadata:
@@ -188,6 +192,7 @@ class PlannedTSARun:
             "expression_source": self.expression_source,
             "min_rna_depth": "" if self.min_rna_depth is None else str(self.min_rna_depth),
             "min_rna_vaf": "" if self.min_rna_vaf is None else str(self.min_rna_vaf),
+            "min_gene_expression": "" if self.min_gene_expression is None else str(self.min_gene_expression),
             "include_unfiltered": (
                 ""
                 if self.include_unfiltered is None
@@ -428,6 +433,7 @@ class _PlanBuilder:
                 expression_source=run.expression_source,
                 min_rna_depth=run.min_rna_depth,
                 min_rna_vaf=run.min_rna_vaf,
+                min_gene_expression=run.min_gene_expression,
                 include_unfiltered=run.include_unfiltered,
                 precomputed=run.precomputed,
                 metadata=run.metadata,
@@ -1302,6 +1308,14 @@ class _PlanBuilder:
                 meta["mhc_predictor"] = eff_meta_pred
             if classify_sequencing_modality(seq) != "unspecified":
                 meta["sequencing_modality"] = classify_sequencing_modality(seq)
+            min_gene_expr: float | None = None
+            if epi_spec.id == "topiary":
+                if "min_gene_expression" in track.params:
+                    raw_mge = track.params["min_gene_expression"]
+                    if raw_mge is not None and raw_mge is not False and str(raw_mge).strip() != "":
+                        min_gene_expr = float(raw_mge)
+                elif orf_label.lower() == "varcode+oncoref":
+                    min_gene_expr = 1.0
             self._register_run(
                 PlannedTSARun(
                     run_id=run_id,
@@ -1318,6 +1332,7 @@ class _PlanBuilder:
                     metadata_file=stage3_step.outputs.get("metadata_file", ""),
                     cancer_type=cancer_type if orf_label.lower() == "varcode+oncoref" else "",
                     expression_source=_infer_expression_source(orf_label, cancer_type),
+                    min_gene_expression=min_gene_expr,
                     metadata=meta,
                 )
             )
@@ -1346,6 +1361,7 @@ class _PlanBuilder:
                 expression_source=pre.expression_source or _infer_expression_source(pre.orf_method, pre.cancer_type),
                 min_rna_depth=pre.min_rna_depth,
                 min_rna_vaf=pre.min_rna_vaf,
+                min_gene_expression=pre.min_gene_expression,
                 include_unfiltered=pre.include_unfiltered,
                 precomputed=True,
                 metadata=meta,
