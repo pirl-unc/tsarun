@@ -23,6 +23,7 @@ scopes: storage-rw
 work_bucket: gs://pirl-tsarun-work
 results_bucket: gs://pirl-tsarun-results
 spot: true
+spot_fallback_to_on_demand: true
 machine_type: n2-standard-16
 gpu_type: L4
 # GCE boot image defaults to ubuntu-2404-lts-amd64 (CPU) or
@@ -30,6 +31,8 @@ gpu_type: L4
 # Ubuntu venv workers when container runtime is not required.
 use_docker: true
 boot_disk_gb: 200
+nextflow_resume: true
+cromwell_call_caching: true
 budget_usd: 45.0
 max_parallel: 6
 runner_image: ghcr.io/pirl-unc/tsarun-runner:latest

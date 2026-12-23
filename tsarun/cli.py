@@ -279,6 +279,11 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
             budget_usd=eff_budget,
             submit=args.submit,
             site=site,
+            resume=not args.no_resume,
+            continue_on_error=not args.fail_fast if hasattr(args, "fail_fast") else experiment.continue_on_error,
+            allow_partial_merge=bool(getattr(args, "allow_partial_merge", False) or experiment.allow_partial_merge),
+            max_parallel=eff_max_p,
+            quiet=bool(getattr(args, "quiet", False)),
         )
     else:
         raise ValueError(f"Unknown backend {args.backend!r}")

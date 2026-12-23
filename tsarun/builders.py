@@ -92,11 +92,17 @@ def nextflow_site_args(
             sample_id=sample_id,
             experiment_name=experiment_name,
         )
-        return ["-c", str(out_dir / rel)], {rel: cfg_text}
+        args = ["-c", str(out_dir / rel)]
+        if site.nextflow_resume:
+            args.append("-resume")
+        return args, {rel: cfg_text}
     if executor == "slurm":
         rel = "configs/slurm.nextflow.config"
         cfg_text = render_nextflow_slurm_config(site)
-        return ["-c", str(out_dir / rel)], {rel: cfg_text}
+        args = ["-c", str(out_dir / rel)]
+        if site.nextflow_resume:
+            args.append("-resume")
+        return args, {rel: cfg_text}
     return [], {}
 
 

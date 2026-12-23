@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -238,12 +238,15 @@ class SiteConfig:
     results_bucket: str = ""
     scratch_dir: str = ""
     spot: bool = True
+    spot_fallback_to_on_demand: bool = False
     machine_type: str = ""
     gpu_type: str = ""
     image_family: str = ""
     image_project: str = ""
     use_docker: bool = True
     boot_disk_gb: int = 200
+    nextflow_resume: bool = True
+    cromwell_call_caching: bool = True
     budget_usd: float | None = None
     max_parallel: int | None = None
     compute_target: str = ""
@@ -323,6 +326,8 @@ class SiteConfig:
             raise ValueError(f"max_parallel must be >= 1, got {self.max_parallel}")
 
         if prov == "gcp":
+            if self.spot_fallback_to_on_demand and not self.spot:
+                raise ValueError("GCP SiteConfig spot_fallback_to_on_demand=True requires spot=True")
             if not self.project.strip():
                 raise ValueError("GCP SiteConfig requires a non-empty 'project'")
             reg = self.region.strip()
@@ -460,6 +465,14 @@ class SiteConfig:
             return str(Path(self.scratch_dir) / suffix)
         return "./work"
 
+    def nextflow_cache_gcs_uri(self, sample_id: str = "", experiment_name: str = "") -> str:
+        """Return the GCS prefix for syncing Nextflow ``.nextflow/cache`` across restarts."""
+        if not self.work_bucket:
+            return ""
+        slug_parts = [p for p in (sample_id, experiment_name) if p]
+        suffix = "/".join(["nextflow-cache", *slug_parts])
+        return f"{self.work_bucket.rstrip('/')}/{suffix}"
+
     def cromwell_root_uri(self, sample_id: str = "", experiment_name: str = "") -> str:
         """Return the Cromwell ``GCPBATCH`` execution root GCS URI."""
         slug_parts = [p for p in (sample_id, experiment_name) if p]
@@ -477,6 +490,11 @@ class SiteConfig:
         safe_sample = re.sub(r"[^A-Za-z0-9._-]+", "_", sample_id or "sample")
         safe_exp = re.sub(r"[^A-Za-z0-9._-]+", "_", experiment_name or "default")
         return f"{self.results_bucket.rstrip('/')}/{safe_sample}/{safe_exp}/steps/{step_id}"
+
+    def step_success_marker_uri(self, sample_id: str, experiment_name: str, step_id: str) -> str:
+        """Return the atomic GCS ``_SUCCESS.json`` receipt URI for one DAG step."""
+        prefix = self.step_remote_prefix(sample_id, experiment_name, step_id)
+        return f"{prefix}/_SUCCESS.json" if prefix else ""
 
     def enrich_case(self, case: PatientCase) -> PatientCase:
         """Return a :class:`PatientCase` with blank reference paths populated from site caches.
@@ -601,12 +619,19 @@ class SiteConfig:
             results_bucket=str(data.get("results_bucket") or "").strip(),
             scratch_dir=str(data.get("scratch_dir") or "").strip(),
             spot=bool(data.get("spot", comp_cfg.get("spot", provider == "gcp"))),
+            spot_fallback_to_on_demand=bool(
+                data.get("spot_fallback_to_on_demand", comp_cfg.get("spot_fallback_to_on_demand", False))
+            ),
             machine_type=str(data.get("machine_type") or comp_cfg.get("machine_type") or "").strip(),
             gpu_type=str(data.get("gpu_type") or comp_cfg.get("gpu_type") or "").strip(),
             image_family=str(data.get("image_family") or comp_cfg.get("image_family") or "").strip(),
             image_project=str(data.get("image_project") or comp_cfg.get("image_project") or "").strip(),
             use_docker=use_docker_val,
             boot_disk_gb=int(data.get("boot_disk_gb") or comp_cfg.get("boot_disk_gb") or 200),
+            nextflow_resume=bool(data.get("nextflow_resume", exec_cfg.get("nextflow_resume", True))),
+            cromwell_call_caching=bool(
+                data.get("cromwell_call_caching", exec_cfg.get("cromwell_call_caching", True))
+            ),
             budget_usd=budget_val,
             max_parallel=max_p_val,
             compute_target=str(data.get("compute_target") or comp_cfg.get("target") or "").strip(),
@@ -673,7 +698,10 @@ class SiteConfig:
             "runner_image": self.effective_runner_image(),
             "use_docker": self.use_docker,
             "spot": self.spot,
+            "spot_fallback_to_on_demand": self.spot_fallback_to_on_demand,
             "boot_disk_gb": self.boot_disk_gb,
+            "nextflow_resume": self.nextflow_resume,
+            "cromwell_call_caching": self.cromwell_call_caching,
             "executors": {
                 "nextflow": self.effective_nextflow_executor(),
                 "wdl": self.effective_wdl_executor(),
@@ -834,6 +862,8 @@ def render_nextflow_gcp_batch_config(
             f"    bootDiskSize = '{site.boot_disk_gb}.GB'",
         ]
     )
+    if site.spot and site.spot_fallback_to_on_demand:
+        lines.append("    maxSpotAttempts = 2")
     if site.service_account:
         lines.append(f"    serviceAccountEmail = '{site.service_account}'")
     if site.network:
@@ -902,9 +932,18 @@ def render_cromwell_gcp_batch_config(
             "        }"
         )
     no_addr_line = "\n          noAddress = true" if site.no_address else ""
+    cache_block = (
+        "\ncall-caching {\n"
+        "  enabled = true\n"
+        "  invalidate-bad-cache-results = true\n"
+        "}\n"
+        if site.cromwell_call_caching
+        else ""
+    )
     return (
         'include required(classpath("application"))\n\n'
         f"// Auto-generated by tsarun from SiteConfig ({site.name})\n"
+        f"{cache_block}"
         "google {\n"
         '  application-name = "cromwell"\n'
         "  auths = [\n"
@@ -1056,6 +1095,97 @@ def index_sidecar_uris(uri: str) -> tuple[str, ...]:
     return ()
 
 
+def gcs_step_resume_guard_script(
+    uploads: Sequence[tuple[str, str]],
+    marker_uri: str,
+    *,
+    step_id: str,
+    command_sha256: str,
+) -> list[str]:
+    """Emit shell lines that skip a step if an atomic GCS ``_SUCCESS.json`` matches ``command_sha256``."""
+    if not marker_uri or not uploads:
+        return []
+    remote_uris = [r_uri for _, r_uri in uploads]
+    verify_py = (
+        "import json, sys; "
+        "doc = json.loads(sys.stdin.read()); "
+        "ok = doc.get('schema') == 'tsarun.gcs_step_success.v1' "
+        "and doc.get('step_id') == sys.argv[1] "
+        "and (not sys.argv[2] or doc.get('command_sha256') == sys.argv[2]); "
+        "sys.exit(0 if ok else 1)"
+    )
+    lines = [
+        f"# --- tsarun GCS atomic _SUCCESS resume guard ({step_id}) ---",
+        'if [ "${TSARUN_NO_RESUME:-0}" != "1" ]; then',
+        f"  _TSARUN_MARKER_JSON=$(_tsarun_gcs_cat {shlex.quote(marker_uri)} 2>/dev/null || true)",
+        '  if [ -n "${_TSARUN_MARKER_JSON}" ] && printf "%s" "${_TSARUN_MARKER_JSON}" | '
+        f"python3 -c {shlex.quote(verify_py)} {shlex.quote(step_id)} {shlex.quote(command_sha256)}; then",
+        "    _TSARUN_ALL_REMOTE_OK=1",
+    ]
+    for r_uri in remote_uris:
+        lines.append(
+            f"    if ! _tsarun_gcs_ls {shlex.quote(r_uri)} >/dev/null 2>&1; then _TSARUN_ALL_REMOTE_OK=0; fi"
+        )
+    lines.extend(
+        [
+            '    if [ "${_TSARUN_ALL_REMOTE_OK}" = "1" ]; then',
+            f'      echo "[tsarun] GCS cache hit for {step_id} ({marker_uri}); skipping execution."',
+            "      exit 0",
+            "    fi",
+            "  fi",
+            "fi",
+        ]
+    )
+    return lines
+
+
+def gcs_step_success_script(
+    uploads: Sequence[tuple[str, str]],
+    marker_uri: str,
+    *,
+    step_id: str,
+    command_sha256: str,
+) -> list[str]:
+    """Emit shell lines that upload curated outputs and then publish an atomic ``_SUCCESS.json`` marker last."""
+    lines = ["# --- Publish curated outputs to GCS results_bucket ---"]
+    for l_path, r_uri in uploads:
+        lines.append(
+            f'if [ -e {shlex.quote(l_path)} ]; then '
+            f"_tsarun_gcs_cp -r {shlex.quote(l_path)} {shlex.quote(r_uri)}; fi"
+        )
+    if marker_uri:
+        manifest_py = (
+            "import datetime, hashlib, json, pathlib, sys\n"
+            "step_id, sha, out_file = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "pairs = json.loads(sys.argv[4])\n"
+            "files = []\n"
+            "for lp, ru in pairs:\n"
+            "  p = pathlib.Path(lp)\n"
+            "  if p.is_file():\n"
+            "    h = hashlib.sha256()\n"
+            "    with p.open('rb') as fh:\n"
+            "      for chunk in iter(lambda: fh.read(1048576), b''): h.update(chunk)\n"
+            "    files.append({'local_path': lp, 'remote_uri': ru, 'size_bytes': p.stat().st_size, 'sha256': h.hexdigest()})\n"
+            "  elif p.is_dir():\n"
+            "    cnt = sum(1 for x in p.rglob('*') if x.is_file())\n"
+            "    files.append({'local_path': lp, 'remote_uri': ru, 'kind': 'directory', 'file_count': cnt})\n"
+            "doc = {'schema': 'tsarun.gcs_step_success.v1', 'step_id': step_id, 'command_sha256': sha, "
+            "'completed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'outputs': files}\n"
+            "pathlib.Path(out_file).write_text(json.dumps(doc, indent=2) + '\\n', encoding='utf-8')\n"
+        )
+        pairs_json = json.dumps([[lp, ru] for lp, ru in uploads])
+        lines.extend(
+            [
+                'mkdir -p "${TSARUN_STEP_STAGE}"',
+                f'TSARUN_SUCCESS_TMP="${{TSARUN_STEP_STAGE}}/{step_id}._SUCCESS.json"',
+                f"python3 -c {shlex.quote(manifest_py)} {shlex.quote(step_id)} "
+                f"{shlex.quote(command_sha256)} \"${{TSARUN_SUCCESS_TMP}}\" {shlex.quote(pairs_json)}",
+                f'_tsarun_gcs_cp "${{TSARUN_SUCCESS_TMP}}" {shlex.quote(marker_uri)}',
+            ]
+        )
+    return lines
+
+
 def wrap_shell_with_gcs_staging(
     shell_command: str,
     *,
@@ -1067,36 +1197,22 @@ def wrap_shell_with_gcs_staging(
     localize_direct_gcs: bool = True,
     generated_files: Mapping[str, str] | None = None,
     bundle_dir: Path | None = None,
+    success_marker_uri: str = "",
+    command_sha256: str = "",
+    enable_gcs_resume: bool = True,
+    nextflow_cache_gcs_uri: str = "",
 ) -> tuple[str, dict[str, str]]:
-    """Wrap a Tier-A worker step command with auditable GCS input localization and output publication.
+    """Wrap a step command with auditable GCS input localization, atomic ``_SUCCESS.json`` publication, and resume.
 
     - Direct ``gs://`` inputs from a case manifest are localized into
       ``${TSARUN_STAGE_DIR}/<step_id>/inputs/<basename>`` (with optional sibling index sidecars)
       and substituted cleanly inside the step shell command.
     - Upstream cross-stage outputs published to ``gs://`` are fetched to their expected local
       path on demand when not already present on local disk.
-    - Curated ``local_outputs`` are published back to ``remote_outputs`` (never scratch).
-
-    Parameters
-    ----------
-    shell_command : str
-        Raw step shell command.
-    input_files : Mapping[str, str]
-        Step input map (key -> path or ``gs://`` URI).
-    upstream_remote_by_local_path : Mapping[str, str]
-        Map of upstream local output path -> published ``gs://`` URI for cross-stage handoff.
-    local_outputs : Mapping[str, str]
-        Step local output map.
-    remote_outputs : Mapping[str, str]
-        Step remote ``gs://`` output map.
-    step_id : str
-        DAG step identifier.
-
-    Returns
-    -------
-    tuple[str, dict[str, str]]
-        ``(wrapped_shell_command, staged_input_map)`` where ``staged_input_map`` maps each
-        direct ``gs://`` URI to its localized shell path expression.
+    - Curated ``local_outputs`` are published back to ``remote_outputs`` (never scratch), followed
+      atomically by ``_SUCCESS.json`` when ``success_marker_uri`` is provided.
+    - When ``nextflow_cache_gcs_uri`` is set, restores and traps-syncs ``.nextflow/cache`` so
+      ``nextflow run -resume`` survives controller restarts.
     """
     direct_gcs_inputs: list[tuple[str, str]] = []
     cross_stage_fetches: list[tuple[str, str]] = []
@@ -1122,7 +1238,7 @@ def wrap_shell_with_gcs_staging(
             seen_uploads.add((l_path, r_uri))
             uploads.append((l_path, r_uri))
 
-    if not direct_gcs_inputs and not cross_stage_fetches and not uploads:
+    if not direct_gcs_inputs and not cross_stage_fetches and not uploads and not nextflow_cache_gcs_uri:
         return shell_command, {}
 
     lines = [
@@ -1138,7 +1254,48 @@ def wrap_shell_with_gcs_staging(
         '    gsutil -m cp "$@"',
         "  fi",
         "}",
+        "_tsarun_gcs_cat() {",
+        "  if command -v gcloud >/dev/null 2>&1; then",
+        '    gcloud storage cat "$@"',
+        "  elif [ -x /snap/bin/gcloud ]; then",
+        '    /snap/bin/gcloud storage cat "$@"',
+        "  else",
+        '    gsutil cat "$@"',
+        "  fi",
+        "}",
+        "_tsarun_gcs_ls() {",
+        "  if command -v gcloud >/dev/null 2>&1; then",
+        '    gcloud storage ls "$@"',
+        "  elif [ -x /snap/bin/gcloud ]; then",
+        '    /snap/bin/gcloud storage ls "$@"',
+        "  else",
+        '    gsutil ls "$@"',
+        "  fi",
+        "}",
     ]
+
+    if enable_gcs_resume and success_marker_uri and uploads:
+        lines.extend(
+            gcs_step_resume_guard_script(
+                uploads,
+                success_marker_uri,
+                step_id=step_id,
+                command_sha256=command_sha256,
+            )
+        )
+
+    if nextflow_cache_gcs_uri:
+        nf_cache_prefix = f"{nextflow_cache_gcs_uri.rstrip('/')}/{step_id}"
+        lines.extend(
+            [
+                f"# --- Sync Nextflow .nextflow/cache for -resume ({step_id}) ---",
+                'mkdir -p "${TSARUN_STEP_STAGE}/nf_cache"',
+                'export NXF_CACHE_DIR="${TSARUN_STEP_STAGE}/nf_cache"',
+                f'_tsarun_gcs_cp -r {shlex.quote(nf_cache_prefix + "/*")} "${{NXF_CACHE_DIR}}/" 2>/dev/null || true',
+                f"_tsarun_sync_nf_cache() {{ _tsarun_gcs_cp -r \"${{NXF_CACHE_DIR}}/*\" {shlex.quote(nf_cache_prefix + '/')} 2>/dev/null || true; }}",
+                "trap _tsarun_sync_nf_cache EXIT",
+            ]
+        )
 
     staged_map: dict[str, str] = {}
     staged_fnames: dict[str, str] = {}
@@ -1216,11 +1373,13 @@ def wrap_shell_with_gcs_staging(
 
     if uploads:
         lines.append("")
-        lines.append("# --- Publish curated outputs to GCS results_bucket ---")
-        for l_path, r_uri in uploads:
-            lines.append(
-                f'if [ -e {shlex.quote(l_path)} ]; then '
-                f"_tsarun_gcs_cp -r {shlex.quote(l_path)} {shlex.quote(r_uri)}; fi"
+        lines.extend(
+            gcs_step_success_script(
+                uploads,
+                success_marker_uri,
+                step_id=step_id,
+                command_sha256=command_sha256,
             )
+        )
 
     return "\n".join(lines), staged_map
