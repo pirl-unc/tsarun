@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import shlex
@@ -100,6 +101,7 @@ class PlannedStep:
     execution_scope: str = "worker"  # controller or worker
     remote_outputs: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
+    command_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -126,6 +128,8 @@ class PlannedStep:
         }
         if self.env:
             out["env"] = dict(self.env)
+        if self.command_sha256:
+            out["command_sha256"] = self.command_sha256
         return out
 
 
@@ -476,7 +480,29 @@ class _PlanBuilder:
                 ):
                     eff_inputs[ref_key] = ref_val
 
+        fp_hasher = hashlib.sha256()
+        fp_hasher.update(shell_cmd.encode("utf-8"))
+        for gk in sorted(step.generated_files):
+            fp_hasher.update(b"\x00")
+            fp_hasher.update(gk.encode("utf-8"))
+            fp_hasher.update(b"\x00")
+            fp_hasher.update(step.generated_files[gk].encode("utf-8"))
+        cmd_sha = fp_hasher.hexdigest()
+
         if self.site is not None:
+            marker_uri = self.site.step_success_marker_uri(
+                self.case.sample_id, self.experiment.name, step.step_id
+            )
+            nf_cache_uri = (
+                self.site.nextflow_cache_gcs_uri(self.case.sample_id, self.experiment.name)
+                if (
+                    scope == "controller"
+                    and step.engine in {"nextflow", "raft"}
+                    and self.site.effective_nextflow_executor() == "google-batch"
+                    and self.site.nextflow_resume
+                )
+                else ""
+            )
             shell_cmd, _staged = wrap_shell_with_gcs_staging(
                 shell_cmd,
                 input_files=eff_inputs,
@@ -487,6 +513,10 @@ class _PlanBuilder:
                 localize_direct_gcs=(scope == "worker"),
                 generated_files=step.generated_files,
                 bundle_dir=self.out_dir,
+                success_marker_uri=marker_uri,
+                command_sha256=cmd_sha,
+                enable_gcs_resume=True,
+                nextflow_cache_gcs_uri=nf_cache_uri,
             )
 
         final_step = PlannedStep(
@@ -511,6 +541,7 @@ class _PlanBuilder:
             execution_scope=scope,
             remote_outputs=remote_outs,
             env=step.env,
+            command_sha256=cmd_sha,
         )
         self.steps[step.step_id] = final_step
         for out_key, local_path in final_step.outputs.items():

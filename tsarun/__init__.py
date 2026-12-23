@@ -1,6 +1,6 @@
 """tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from .builders import (
     BuiltCommand,
@@ -155,6 +155,8 @@ from .site import (
     SiteReferences,
     build_magnetar_runtime_profile,
     classify_execution_scope,
+    gcs_step_resume_guard_script,
+    gcs_step_success_script,
     index_sidecar_uris,
     infer_gcp_region_from_zone,
     is_gcs_uri,
@@ -278,6 +280,8 @@ __all__ = [
     "format_plus",
     "format_run_id",
     "format_short_schedule_banner",
+    "gcs_step_resume_guard_script",
+    "gcs_step_success_script",
     "get_pipeline",
     "harmonize_rna_expression",
     "index_sidecar_uris",

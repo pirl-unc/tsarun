@@ -145,6 +145,8 @@ def _render_runplz_backend_config(site: SiteConfig | None, target_backend: str) 
             if site.scopes:
                 gcp_args.append(f"scopes={site.scopes!r}")
             gcp_args.append(f"spot={bool(site.spot)!r}")
+            if site.spot and site.spot_fallback_to_on_demand:
+                gcp_args.append("spot_fallback_to_on_demand=True")
             if site.fallback_zones:
                 gcp_args.append(f"fallback_zones={site.fallback_zones!r}")
         app_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
@@ -201,47 +203,151 @@ def render_runplz_app(
     *,
     site: SiteConfig | None = None,
     target_backend: str = "",
+    resume: bool = True,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
+    max_parallel: int | None = None,
+    receipts_path: str = "",
 ) -> str:
-    """Generate a ready-to-run ``runplz`` Python job module distinguishing controller vs worker steps.
+    """Generate a durable, dependency-driven ``runplz`` Python DAG module.
 
     Worker-scoped steps (Tier-A Python, container, CWL, local Snakemake/miniwdl) are decorated
-    with ``@app.function(...)`` and dispatched concurrently via ``.spawn()`` + ``gather()``.
+    with ``@app.function(...)`` using typed ``Retries(...)`` escalation (RAM, disk, timeout, and
+    Spot -> on-demand fallback) and raise classified ``runplz.errors`` exceptions on failure.
     Controller-scoped steps (Magnetar/OpenVax, Nextflow ``google-batch``/``slurm``, Cromwell
     ``GCPBATCH``, Snakemake ``googlebatch``/``slurm``) execute directly on the controller host
-    inside ``@app.local_entrypoint()`` without container double-wrapping.
+    without container double-wrapping.
+
+    The generated ``main()`` executes steps in dependency-driven order (without rigid wave
+    barriers), skips steps whose atomic GCS ``_SUCCESS.json`` marker matches ``command_sha256``
+    before provisioning a VM, isolates per-step failures under ``continue_on_error`` /
+    ``allow_partial_merge``, and writes live step receipts to ``receipts_path``.
     """
     eff_target = (
         target_backend or (site.effective_runplz_target() if site is not None else "") or "local"
     ).strip().lower()
     cfg_imports, app_kwargs = _render_runplz_backend_config(site, eff_target)
-    runplz_imports = sorted({"App", "Image", "gather", *cfg_imports})
-    by_id = plan.step_map()
-    has_controller = any(s.execution_scope == "controller" for s in plan.steps)
+    runplz_imports = sorted({"App", "Image", "Retries", "gather", *cfg_imports})
+    topo = plan.topological_steps()
+    eff_max_p = max(1, int(max_parallel or (site.max_parallel if site and site.max_parallel else 4)))
+    nvme_capable = eff_target in {"gcp", "aws", "slurm"}
 
     app_args = [f'"tsarun-{plan.sample_id}-{plan.experiment_name}"', *app_kwargs]
     lines = [
-        '"""Auto-generated runplz job module for tsarun execution plan (wave-parallel, scope-aware)."""',
+        '"""Auto-generated durable runplz DAG module for tsarun execution plan (scope-aware, GCS-resumable)."""',
         "",
         "from __future__ import annotations",
         "",
+        "import concurrent.futures",
+        "import json",
+        "import os",
+        "import pathlib",
+        "import shutil",
+        "import subprocess",
+        "import sys",
+        "import time",
+        "",
+        f"from runplz import {', '.join(runplz_imports)}",
+        "",
+        f"app = App({', '.join(app_args)})",
+        "",
+        "",
+        "def _run_step_shell(step_id: str, script: str, *, raise_classified: bool) -> dict[str, object]:",
+        "    t0 = time.monotonic()",
+        '    env = dict(os.environ)',
+        '    if not RESUME:',
+        '        env["TSARUN_NO_RESUME"] = "1"',
+        "    proc = subprocess.run(",
+        '        ["bash", "-euo", "pipefail", "-c", script],',
+        "        stderr=subprocess.PIPE,",
+        "        text=True,",
+        "        env=env,",
+        "        check=False,",
+        "    )",
+        "    elapsed = round(time.monotonic() - t0, 3)",
+        '    stderr_text = proc.stderr or ""',
+        "    if stderr_text:",
+        "        sys.stderr.write(stderr_text)",
+        "        sys.stderr.flush()",
+        '    stderr_tail = stderr_text[-4096:]',
+        "    if proc.returncode != 0 and raise_classified:",
+        "        msg = f'Step {step_id} failed with exit code {proc.returncode}'",
+        "        try:",
+        "            from runplz.errors import classify_failure",
+        "            raise classify_failure(msg, exit_code=proc.returncode, stderr=stderr_tail)",
+        "        except ImportError:",
+        "            raise RuntimeError(f'{msg}: {stderr_tail[-400:]}')",
+        "    return {",
+        '        "step_id": step_id,',
+        '        "returncode": proc.returncode,',
+        '        "duration_sec": elapsed,',
+        '        "message": stderr_tail.strip().splitlines()[-1][:240] if (proc.returncode != 0 and stderr_tail.strip()) else "",',
+        "    }",
+        "",
+        "",
+        "def _gcs_cli() -> list[str] | None:",
+        '    if shutil.which("gcloud"):',
+        '        return ["gcloud", "storage"]',
+        '    if pathlib.Path("/snap/bin/gcloud").is_file():',
+        '        return ["/snap/bin/gcloud", "storage"]',
+        '    if shutil.which("gsutil"):',
+        '        return ["gsutil"]',
+        "    return None",
+        "",
+        "",
+        "def _check_gcs_step_complete(step_id: str, marker_uri: str, expected_sha: str, remote_uris: list[str]) -> bool:",
+        "    if not marker_uri or not remote_uris:",
+        "        return False",
+        "    cli = _gcs_cli()",
+        "    if cli is None:",
+        "        return False",
+        '    cat_res = subprocess.run([*cli, "cat", marker_uri], capture_output=True, text=True, check=False)',
+        "    if cat_res.returncode != 0 or not cat_res.stdout.strip():",
+        "        return False",
+        "    try:",
+        "        doc = json.loads(cat_res.stdout)",
+        "    except ValueError:",
+        "        return False",
+        '    if doc.get("schema") != "tsarun.gcs_step_success.v1" or doc.get("step_id") != step_id:',
+        "        return False",
+        '    if expected_sha and doc.get("command_sha256") != expected_sha:',
+        "        return False",
+        "    for uri in remote_uris:",
+        '        ls_res = subprocess.run([*cli, "ls", uri], capture_output=True, text=True, check=False)',
+        "        if ls_res.returncode != 0:",
+        "            return False",
+        "    return True",
+        "",
+        "",
+        "def _write_receipts(path_str: str, receipts: dict[str, dict[str, object]]) -> None:",
+        "    if not path_str:",
+        "        return",
+        "    p = pathlib.Path(path_str)",
+        "    p.parent.mkdir(parents=True, exist_ok=True)",
+        '    tmp = p.with_suffix(p.suffix + ".tmp")',
+        '    tmp.write_text(json.dumps(receipts, indent=2, sort_keys=True) + "\\n", encoding="utf-8")',
+        "    tmp.replace(p)",
+        "",
     ]
-    if has_controller:
-        lines.append("import concurrent.futures")
-    lines.extend(
-        [
-            "import subprocess",
-            "",
-            f"from runplz import {', '.join(runplz_imports)}",
-            "",
-            f"app = App({', '.join(app_args)})",
-            "",
-        ]
-    )
 
     default_worker_image = site.effective_runner_image() if site is not None else "ubuntu:22.04"
-    spot_retries = 2 if (site is not None and site.spot) else 0
+    max_retries = 2 if (site is not None and site.spot) else 1
 
-    for step in plan.topological_steps():
+    step_meta: dict[str, dict[str, object]] = {}
+    for step in topo:
+        marker_uri = (
+            site.step_success_marker_uri(plan.sample_id, plan.experiment_name, step.step_id)
+            if (site is not None and step.remote_outputs)
+            else ""
+        )
+        step_meta[step.step_id] = {
+            "scope": step.execution_scope,
+            "depends_on": list(step.depends_on),
+            "marker_uri": marker_uri,
+            "command_sha256": step.command_sha256,
+            "remote_outputs": sorted(set(step.remote_outputs.values())),
+        }
+
         if step.execution_scope == "controller":
             fn_name = f"controller_step_{step.step_id}"
             lines.extend(
@@ -250,8 +356,9 @@ def render_runplz_app(
                     "# Launches its own remote cloud/cluster jobs directly from the controller.",
                     f"def {fn_name}() -> dict[str, object]:",
                     f"    script = {step.shell_command!r}",
-                    '    proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=False)',
-                    f'    return {{"step_id": {step.step_id!r}, "scope": "controller", "returncode": proc.returncode}}',
+                    f'    res = _run_step_shell({step.step_id!r}, script, raise_classified=False)',
+                    '    res["scope"] = "controller"',
+                    "    return res",
                     "",
                 ]
             )
@@ -262,16 +369,23 @@ def render_runplz_app(
             img = f'Image.from_registry("{step.container_image}")'
         else:
             img = f'Image.from_registry("{default_worker_image}")'
+        max_mem = max(step.resources.memory_gb * 4, 64)
+        max_disk = max(step.resources.disk_gb * 4, 500)
+        retries_expr = (
+            f"Retries(max_retries={max_retries}, memory_multiplier=2.0, max_memory={max_mem}, "
+            f"disk_multiplier=2.0, max_disk={max_disk}, timeout_multiplier=1.5)"
+        )
         fn_args = [
             f"image={img}",
             f"min_cpu={step.resources.cpus}",
             f"min_memory={step.resources.memory_gb}",
             f"min_disk={step.resources.disk_gb}",
+            f"retries={retries_expr}",
         ]
+        if nvme_capable and step.resources.disk_gb >= 200:
+            fn_args.append(f"local_nvme_gb={step.resources.disk_gb}")
         if step.resources.gpu:
             fn_args.append(f'gpu="{step.resources.gpu}"')
-        if spot_retries:
-            fn_args.append(f"retries={spot_retries}")
         if step.env:
             fn_args.append(f"env={dict(step.env)!r}")
         lines.extend(
@@ -280,47 +394,152 @@ def render_runplz_app(
                 f"@app.function({', '.join(fn_args)})",
                 f"def {fn_name}() -> dict[str, object]:",
                 f"    script = {step.shell_command!r}",
-                '    proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=False)',
-                f'    return {{"step_id": {step.step_id!r}, "scope": "worker", "returncode": proc.returncode}}',
+                f'    res = _run_step_shell({step.step_id!r}, script, raise_classified=True)',
+                '    res["scope"] = "worker"',
+                "    return res",
                 "",
             ]
         )
 
+    fn_registry_entries = ", ".join(
+        f"{s.step_id!r}: {'controller_step_' if s.execution_scope == 'controller' else 'step_'}{s.step_id}"
+        for s in topo
+    )
     lines.extend(
         [
+            f"RESUME = {bool(resume)!r}",
+            f"CONTINUE_ON_ERROR = {bool(continue_on_error)!r}",
+            f"ALLOW_PARTIAL_MERGE = {bool(allow_partial_merge)!r}",
+            f"MAX_PARALLEL = {eff_max_p}",
+            f"TSAMERGE_STEP_ID = {plan.tsamerge_step_id!r}",
+            f"RECEIPTS_PATH = {receipts_path!r}",
+            f"STEP_ORDER = {[s.step_id for s in topo]!r}",
+            f"STEP_META = {step_meta!r}",
+            f"STEP_FUNCS = {{{fn_registry_entries}}}",
+            "",
+            "",
             "@app.local_entrypoint()",
             "def main() -> None:",
-            "    # Dispatches worker steps via .spawn() + gather() and controller steps natively on controller",
+            "    # Dependency-driven DAG dispatcher with GCS _SUCCESS.json resume and failure isolation",
+            "    if not STEP_ORDER:",
+            "        return",
+            "    receipts: dict[str, dict[str, object]] = {}",
+            "    succeeded: set[str] = set()",
+            "    failed: set[str] = set()",
+            "    pending: list[str] = list(STEP_ORDER)",
+            "    in_flight: dict[str, tuple[str, object, float]] = {}",
+            "    halted = False",
+            "    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_PARALLEL) as ctrl_pool:",
+            "        while pending or in_flight:",
+            "            made_progress = True",
+            "            while made_progress and not halted:",
+            "                made_progress = False",
+            "                for sid in list(pending):",
+            "                    meta = STEP_META[sid]",
+            '                    deps = list(meta["depends_on"])',
+            "                    failed_deps = [d for d in deps if d in failed]",
+            "                    if failed_deps:",
+            "                        if ALLOW_PARTIAL_MERGE and sid == TSAMERGE_STEP_ID:",
+            "                            unsettled = [d for d in deps if d in STEP_META and d not in succeeded and d not in failed]",
+            "                            if unsettled:",
+            "                                continue",
+            "                        else:",
+            "                            pending.remove(sid)",
+            "                            failed.add(sid)",
+            "                            receipts[sid] = {",
+            '                                "step_id": sid,',
+            '                                "scope": meta["scope"],',
+            '                                "status": "blocked",',
+            '                                "returncode": None,',
+            '                                "duration_sec": 0.0,',
+            '                                "message": f"Blocked by failed dependency: {failed_deps[0]}",',
+            "                            }",
+            "                            _write_receipts(RECEIPTS_PATH, receipts)",
+            "                            made_progress = True",
+            "                            continue",
+            "                    unmet = [d for d in deps if d in STEP_META and d not in succeeded and not (ALLOW_PARTIAL_MERGE and sid == TSAMERGE_STEP_ID and d in failed)]",
+            "                    if unmet:",
+            "                        continue",
+            "                    if len(in_flight) >= MAX_PARALLEL:",
+            "                        break",
+            "                    pending.remove(sid)",
+            "                    if RESUME and _check_gcs_step_complete(",
+            "                        sid,",
+            '                        str(meta["marker_uri"]),',
+            '                        str(meta["command_sha256"]),',
+            '                        list(meta["remote_outputs"]),',
+            "                    ):",
+            "                        succeeded.add(sid)",
+            "                        receipts[sid] = {",
+            '                            "step_id": sid,',
+            '                            "scope": meta["scope"],',
+            '                            "status": "cached",',
+            '                            "returncode": 0,',
+            '                            "duration_sec": 0.0,',
+            '                            "message": f"GCS _SUCCESS.json verified ({meta[\'marker_uri\']})",',
+            "                        }",
+            "                        _write_receipts(RECEIPTS_PATH, receipts)",
+            "                        made_progress = True",
+            "                        continue",
+            "                    fn = STEP_FUNCS[sid]",
+            '                    if meta["scope"] == "controller":',
+            '                        in_flight[sid] = ("controller", ctrl_pool.submit(fn), time.monotonic())',
+            "                    else:",
+            '                        in_flight[sid] = ("worker", fn.spawn(), time.monotonic())',
+            "                    made_progress = True",
+            "            if not in_flight:",
+            "                break",
+            "            done_sids: list[str] = []",
+            "            for sid, (kind, handle, _started) in list(in_flight.items()):",
+            '                if kind == "controller" and handle.done():',
+            "                    done_sids.append(sid)",
+            '                elif kind == "worker":',
+            '                    raw_fut = getattr(handle, "_future", None)',
+            "                    if raw_fut is None or raw_fut.done():",
+            "                        done_sids.append(sid)",
+            "            if not done_sids:",
+            "                time.sleep(0.5)",
+            "                continue",
+            "            for sid in done_sids:",
+            "                kind, handle, started = in_flight.pop(sid)",
+            "                elapsed = round(time.monotonic() - started, 3)",
+            "                try:",
+            '                    res = handle.result() if kind == "controller" else gather([handle])[0]',
+            "                    rc = int(res.get('returncode', 0)) if isinstance(res, dict) else 0",
+            '                    msg = str(res.get("message", "")) if isinstance(res, dict) else ""',
+            "                    dur = float(res.get('duration_sec', elapsed)) if isinstance(res, dict) else elapsed",
+            "                except Exception as exc:",
+            "                    rc = int(getattr(exc, 'exit_code', None) or 1)",
+            '                    msg = f"{type(exc).__name__}: {exc}"',
+            "                    dur = elapsed",
+            "                if rc == 0:",
+            "                    succeeded.add(sid)",
+            "                    receipts[sid] = {",
+            '                        "step_id": sid,',
+            '                        "scope": kind,',
+            '                        "status": "succeeded",',
+            '                        "returncode": 0,',
+            '                        "duration_sec": dur,',
+            '                        "message": msg,',
+            "                    }",
+            "                else:",
+            "                    failed.add(sid)",
+            "                    receipts[sid] = {",
+            '                        "step_id": sid,',
+            '                        "scope": kind,',
+            '                        "status": "failed",',
+            '                        "returncode": rc,',
+            '                        "duration_sec": dur,',
+            '                        "message": msg,',
+            "                    }",
+            "                    if not CONTINUE_ON_ERROR:",
+            "                        halted = True",
+            "                _write_receipts(RECEIPTS_PATH, receipts)",
+            "    if failed:",
+            '        raise RuntimeError(f"tsarun cloud DAG finished with {len(failed)} failed/blocked step(s): {sorted(failed)}")',
+            "",
         ]
     )
-    if not schedule.waves:
-        lines.append("    return")
-    for w in schedule.waves:
-        worker_sids = [sid for sid in w.step_ids if by_id[sid].execution_scope != "controller"]
-        ctrl_sids = [sid for sid in w.step_ids if by_id[sid].execution_scope == "controller"]
-        lines.append(
-            f"    # Wave {w.wave} ({len(w.step_ids)} step(s): {len(worker_sids)} worker, {len(ctrl_sids)} controller, "
-            f"est. {w.wall_clock_s:.0f}s, ${w.estimated_usd:.2f})"
-        )
-        lines.append(f"    wave_{w.wave}_res: list[dict[str, object]] = []")
-        if worker_sids:
-            handles = ", ".join(f"step_{sid}.spawn()" for sid in worker_sids)
-            lines.append(f"    wave_{w.wave}_handles = [{handles}]")
-        if len(ctrl_sids) == 1:
-            lines.append(f"    wave_{w.wave}_res.append(controller_step_{ctrl_sids[0]}())")
-        elif len(ctrl_sids) > 1:
-            lines.append(f"    with concurrent.futures.ThreadPoolExecutor(max_workers={len(ctrl_sids)}) as _pool:")
-            futs = ", ".join(f"_pool.submit(controller_step_{sid})" for sid in ctrl_sids)
-            lines.append(f"        wave_{w.wave}_res.extend(f.result() for f in [{futs}])")
-        if worker_sids:
-            lines.append(f"    wave_{w.wave}_res.extend(gather(wave_{w.wave}_handles))")
-        lines.append(f'    print("Wave {w.wave}:", wave_{w.wave}_res)')
-        lines.append(
-            f'    wave_{w.wave}_failed = [r for r in wave_{w.wave}_res if r.get("returncode", 0) != 0]'
-        )
-        lines.append(f"    if wave_{w.wave}_failed:")
-        lines.append(f'        raise RuntimeError(f"Wave {w.wave} failed: {{wave_{w.wave}_failed}}")')
-    lines.append("")
     return "\n".join(lines)
 
 
@@ -337,6 +556,9 @@ def write_script_bundle(
     budget_usd: float | None = None,
     site: SiteConfig | None = None,
     runplz_target: str = "",
+    resume: bool = True,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
 ) -> ExecutionSummary:
     """Materialize a complete, auditable, runnable bundle without executing heavy tools.
 
@@ -495,8 +717,19 @@ def write_script_bundle(
     dag_md.write_text("\n".join(dag_lines) + "\n", encoding="utf-8")
 
     runplz_script = target_dir / "runplz_app.py"
+    receipts_json_path = str(target_dir / "cloud_step_receipts.json")
     runplz_script.write_text(
-        render_runplz_app(plan, schedule, site=site, target_backend=runplz_target),
+        render_runplz_app(
+            plan,
+            schedule,
+            site=site,
+            target_backend=runplz_target,
+            resume=resume,
+            continue_on_error=continue_on_error,
+            allow_partial_merge=allow_partial_merge,
+            max_parallel=max_parallel,
+            receipts_path=receipts_json_path,
+        ),
         encoding="utf-8",
     )
 
@@ -947,8 +1180,13 @@ def execute_runplz(
     budget_usd: float | None = None,
     submit: bool = False,
     site: SiteConfig | None = None,
+    resume: bool = True,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
+    max_parallel: int | None = None,
+    quiet: bool = False,
 ) -> ExecutionSummary:
-    """Emit a wave-parallel, scope-aware ``runplz`` job bundle and optionally dispatch it via ``runplz <target>``."""
+    """Emit a durable, dependency-driven ``runplz`` DAG bundle and optionally dispatch it."""
     eff_target = (
         target_backend or (site.effective_runplz_target() if site is not None else "slurm")
     ).strip().lower()
@@ -967,7 +1205,7 @@ def execute_runplz(
             "brev": "brev-l4",
             "ssh": "local",
         }.get(eff_target, eff_target)
-    eff_max_p = site.max_parallel if (site is not None and site.max_parallel is not None) else 8
+    eff_max_p = max_parallel or (site.max_parallel if (site is not None and site.max_parallel is not None) else 8)
     bundle = write_script_bundle(
         plan,
         out_dir=out_dir,
@@ -977,10 +1215,15 @@ def execute_runplz(
         budget_usd=budget_usd,
         site=site,
         runplz_target=eff_target,
+        resume=resume,
+        continue_on_error=continue_on_error,
+        allow_partial_merge=allow_partial_merge,
     )
+    target_dir = Path(bundle.out_dir)
+    pf: PreflightReport | None = None
     if case is not None:
         pf = run_preflight(plan, case, backend="runplz", site=site)
-        pf_path = Path(bundle.out_dir) / "preflight.json"
+        pf_path = target_dir / "preflight.json"
         pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
 
     cmd = ["runplz", eff_target, bundle.runplz_script]
@@ -1009,18 +1252,79 @@ def execute_runplz(
             receipts=(receipt,),
         )
 
+    schedule = build_compute_schedule(
+        plan,
+        target=target_alias,
+        max_parallel=eff_max_p,
+        budget_usd=budget_usd,
+    )
+    monitor = RunMonitor(plan, schedule, target_dir, quiet=quiet)
+    monitor.start_run(message=f"Dispatching {len(plan.steps)} steps on runplz:{eff_target}")
+    receipts_file = target_dir / "cloud_step_receipts.json"
+    if receipts_file.exists():
+        receipts_file.unlink()
+
     t0 = time.monotonic()
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     elapsed = time.monotonic() - t0
-    receipt = StepReceipt(
-        step_id="runplz_dispatch",
-        status="succeeded" if proc.returncode == 0 else "failed",
-        returncode=proc.returncode,
-        duration_sec=elapsed,
-        command=shlex.join(cmd),
-        message=(proc.stderr or proc.stdout or "").strip()[-400:],
+
+    step_receipts: list[StepReceipt] = []
+    if receipts_file.is_file():
+        try:
+            raw_map = json.loads(receipts_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_map = {}
+        if isinstance(raw_map, dict) and raw_map:
+            for step in plan.topological_steps():
+                rec = raw_map.get(step.step_id)
+                if not isinstance(rec, dict):
+                    continue
+                st = str(rec.get("status") or "failed")
+                rc = rec.get("returncode")
+                dur = float(rec.get("duration_sec") or 0.0)
+                msg = str(rec.get("message") or "")
+                rc_int = rc if isinstance(rc, int) else (-1 if st in {"blocked", "failed"} else 0)
+                monitor.update_step(
+                    step.step_id,
+                    st,
+                    returncode=rc_int,
+                    duration_s=dur,
+                    message=msg,
+                )
+                step_receipts.append(
+                    StepReceipt(
+                        step_id=step.step_id,
+                        status=st,
+                        returncode=rc_int,
+                        duration_sec=dur,
+                        command=step.shell_command,
+                        message=msg,
+                    )
+                )
+
+    if not step_receipts:
+        step_receipts.append(
+            StepReceipt(
+                step_id="runplz_dispatch",
+                status="succeeded" if proc.returncode == 0 else "failed",
+                returncode=proc.returncode,
+                duration_sec=elapsed,
+                command=shlex.join(cmd),
+                message=(proc.stderr or proc.stdout or "").strip()[-400:],
+            )
+        )
+
+    monitor.finish_run()
+    report: RunReport = build_run_report(
+        plan=plan,
+        schedule=schedule,
+        backend=f"runplz:{eff_target}",
+        step_receipts=[r.to_dict() for r in step_receipts],
+        elapsed_s=elapsed,
+        preflight=pf,
     )
-    return ExecutionSummary(
+    rep_json, rep_md, rep_html = write_run_report(report, target_dir)
+    summary = ExecutionSummary(
         backend=f"runplz:{eff_target}",
         out_dir=bundle.out_dir,
         plan_json=bundle.plan_json,
@@ -1032,8 +1336,15 @@ def execute_runplz(
         compute_plan_json=bundle.compute_plan_json,
         compute_plan_md=bundle.compute_plan_md,
         preflight_json=bundle.preflight_json,
-        dashboard_html=bundle.dashboard_html,
-        status_json=bundle.status_json,
+        dashboard_html=str(monitor.dashboard_path),
+        status_json=str(monitor.status_path),
+        report_md=str(rep_md),
+        report_json=str(rep_json),
+        report_html=str(rep_html),
         site_json=bundle.site_json,
-        receipts=(receipt,),
+        receipts=tuple(step_receipts),
     )
+    (target_dir / "execution_state.json").write_text(
+        json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
