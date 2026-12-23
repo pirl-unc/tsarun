@@ -1,6 +1,6 @@
 """tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from .builders import (
     BuiltCommand,
@@ -47,6 +47,7 @@ from .planner import (
 from .preflight import (
     CheckItem,
     PreflightReport,
+    check_gcp_credentials_project,
     check_local_input_file,
     run_doctor,
     run_preflight,
@@ -138,6 +139,10 @@ from .select import (
     write_selected_panel,
 )
 from .site import (
+    DEFAULT_GCP_CPU_IMAGE_FAMILY,
+    DEFAULT_GCP_CPU_IMAGE_PROJECT,
+    DEFAULT_GCP_GPU_IMAGE_FAMILY,
+    DEFAULT_GCP_GPU_IMAGE_PROJECT,
     DEFAULT_GCP_RUNNER_IMAGE,
     VALID_CWL_RUNNERS,
     VALID_EXECUTION_SCOPES,
@@ -178,6 +183,10 @@ __all__ = [
     "CheckpointedPredictorRunner",
     "ComputeSchedule",
     "ComputeTarget",
+    "DEFAULT_GCP_CPU_IMAGE_FAMILY",
+    "DEFAULT_GCP_CPU_IMAGE_PROJECT",
+    "DEFAULT_GCP_GPU_IMAGE_FAMILY",
+    "DEFAULT_GCP_GPU_IMAGE_PROJECT",
     "DEFAULT_GCP_RUNNER_IMAGE",
     "DEFAULT_HEAVY_PREDICTORS",
     "DEFAULT_TIER_A_PREDICTORS",
@@ -253,6 +262,7 @@ __all__ = [
     "build_tsamerge_command",
     "build_verify_ms_command",
     "calibrate_rna_library",
+    "check_gcp_credentials_project",
     "check_local_input_file",
     "classify_execution_scope",
     "classify_sequencing_modality",

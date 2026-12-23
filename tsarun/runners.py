@@ -123,6 +123,13 @@ def _render_runplz_backend_config(site: SiteConfig | None, target_backend: str) 
                 gcp_args.append(f"zone={site.zone!r}")
             if site.machine_type:
                 gcp_args.append(f"machine_type={site.machine_type!r}")
+            img_family = site.effective_image_family()
+            if img_family:
+                gcp_args.append(f"image_family={img_family!r}")
+            img_project = site.effective_image_project()
+            if img_project:
+                gcp_args.append(f"image_project={img_project!r}")
+            gcp_args.append(f"use_docker={bool(site.use_docker)!r}")
             if site.boot_disk_gb:
                 gcp_args.append(f"boot_disk_gb={site.boot_disk_gb}")
             if site.network:
