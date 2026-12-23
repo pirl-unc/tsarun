@@ -12,15 +12,23 @@ fallback_zones:
   - us-east1-c
   - us-east1-d
 service_account: tsarun-runner@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com
+# For private VPC org policies (no external IP), set full network/subnet self-links and
+# no_address: true + iap_tunnel: true (e.g. network: projects/<project>/global/networks/<vpc>,
+# subnet: projects/<project>/regions/<region>/subnetworks/<subnet>).
 network: default
 subnet: default
 no_address: false
+iap_tunnel: false
 scopes: storage-rw
 work_bucket: gs://pirl-tsarun-work
 results_bucket: gs://pirl-tsarun-results
 spot: true
 machine_type: n2-standard-16
 gpu_type: L4
+# GCE boot image defaults to ubuntu-2404-lts-amd64 (CPU) or
+# ubuntu-accelerator-2404-amd64-with-nvidia-595 (GPU). Set use_docker: false for native
+# Ubuntu venv workers when container runtime is not required.
+use_docker: true
 boot_disk_gb: 200
 budget_usd: 45.0
 max_parallel: 6

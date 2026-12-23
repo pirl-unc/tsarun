@@ -12,11 +12,15 @@ import yaml
 from tsarun.catalog import get_pipeline
 from tsarun.cli import main
 from tsarun.planner import plan_experiment, validate_plan_provenance
-from tsarun.preflight import run_preflight
+from tsarun.preflight import check_gcp_credentials_project, run_preflight
 from tsarun.runners import execute_runplz, render_runplz_app, write_script_bundle
 from tsarun.schedule import build_compute_schedule
 from tsarun.schema import ExperimentSpec, PatientCase, TrackSpec
 from tsarun.site import (
+    DEFAULT_GCP_CPU_IMAGE_FAMILY,
+    DEFAULT_GCP_CPU_IMAGE_PROJECT,
+    DEFAULT_GCP_GPU_IMAGE_FAMILY,
+    DEFAULT_GCP_GPU_IMAGE_PROJECT,
     VALID_RUNPLZ_TARGETS,
     SiteConfig,
     classify_execution_scope,
@@ -542,3 +546,97 @@ def test_colo829_gcp_end_to_end_dry_run_cli(tmp_path: Path) -> None:
         ]
     )
     assert rc_pf == 0
+
+
+def test_gcp_boot_image_defaults_snap_gcloud_and_credentials_preflight(tmp_path: Path) -> None:
+    # CPU GCP site defaults to Ubuntu 24.04 LTS (never deprecated common-cu123-py310)
+    cpu_site = SiteConfig(
+        name="gcp-cpu-private",
+        provider="gcp",
+        project="lccc-rubinsteyn-vincent-labs",
+        zone="us-east1-b",
+        work_bucket="gs://igi-sbx-984037-workflows",
+        results_bucket="gs://igi-sbx-984037-results",
+        no_address=True,
+        iap_tunnel=True,
+        use_docker=False,
+    )
+    assert cpu_site.effective_image_family() == DEFAULT_GCP_CPU_IMAGE_FAMILY
+    assert cpu_site.effective_image_project() == DEFAULT_GCP_CPU_IMAGE_PROJECT
+    assert cpu_site.use_docker is False
+    cpu_dict = cpu_site.to_dict()
+    assert cpu_dict["image_family"] == DEFAULT_GCP_CPU_IMAGE_FAMILY
+    assert cpu_dict["image_project"] == DEFAULT_GCP_CPU_IMAGE_PROJECT
+    assert cpu_dict["use_docker"] is False
+
+    # GPU GCP site defaults to Ubuntu accelerator image family
+    gpu_site = SiteConfig.from_file(EXAMPLES / "sites/gcp.yaml")
+    assert gpu_site.effective_image_family() == DEFAULT_GCP_GPU_IMAGE_FAMILY
+    assert gpu_site.effective_image_project() == DEFAULT_GCP_GPU_IMAGE_PROJECT
+    assert gpu_site.use_docker is True
+
+    # Explicit override survives from_dict -> to_dict -> render_runplz_app
+    custom_site = SiteConfig.from_dict(
+        {
+            "name": "gcp-custom",
+            "provider": "gcp",
+            "project": "lccc-rubinsteyn-vincent-labs",
+            "zone": "us-east1-b",
+            "work_bucket": "gs://igi-sbx-984037-workflows",
+            "results_bucket": "gs://igi-sbx-984037-results",
+            "image_family": "my-custom-family",
+            "image_project": "my-custom-project",
+            "use_docker": False,
+        }
+    )
+    case = PatientCase.from_file(EXAMPLES / "colo829/case_colo829_gcp.yaml")
+    exp = ExperimentSpec(
+        name="img_check",
+        tracks=(TrackSpec(genomics="smaht-dac", orf_method="varcode", epitope_method="topiary", sequencing=("PacBio",)),),
+        include_precomputed_tsa=False,
+    )
+    plan = plan_experiment(case, exp, out_dir=tmp_path / "custom", site=custom_site)
+    sched = build_compute_schedule(plan, target="gcp-c3-standard-16", max_parallel=2)
+    rp_src = render_runplz_app(plan, sched, site=custom_site, target_backend="gcp")
+    compile(rp_src, "runplz_app_custom.py", "exec")
+    assert "image_family='my-custom-family'" in rp_src
+    assert "image_project='my-custom-project'" in rp_src
+    assert "use_docker=False" in rp_src
+
+    # Ubuntu GCE snap gcloud fallback is emitted inside _tsarun_gcs_cp
+    cwl_step = plan.step_map()["s1_smaht_dac_t0_pacbio"]
+    assert "elif [ -x /snap/bin/gcloud ]; then" in cwl_step.shell_command
+    assert '/snap/bin/gcloud storage cp "$@"' in cwl_step.shell_command
+
+    # GOOGLE_APPLICATION_CREDENTIALS project-mismatch detection
+    wrong_sa = tmp_path / "wrong_project.json"
+    wrong_sa.write_text(json.dumps({"type": "service_account", "project_id": "other-project-123"}), encoding="utf-8")
+    right_sa = tmp_path / "right_project.json"
+    right_sa.write_text(json.dumps({"type": "service_account", "project_id": "lccc-rubinsteyn-vincent-labs"}), encoding="utf-8")
+
+    assert check_gcp_credentials_project(cpu_site, env={}) is None
+    warn_item = check_gcp_credentials_project(
+        cpu_site, backend="script", env={"GOOGLE_APPLICATION_CREDENTIALS": str(wrong_sa)}
+    )
+    assert warn_item is not None
+    assert warn_item.status == "warning"
+    assert "other-project-123" in warn_item.detail
+    assert "lccc-rubinsteyn-vincent-labs" in warn_item.detail
+
+    blocker_item = check_gcp_credentials_project(
+        cpu_site, backend="local", env={"GOOGLE_APPLICATION_CREDENTIALS": str(wrong_sa)}
+    )
+    assert blocker_item is not None
+    assert blocker_item.status == "blocker"
+
+    ok_item = check_gcp_credentials_project(
+        cpu_site, backend="local", env={"GOOGLE_APPLICATION_CREDENTIALS": str(right_sa)}
+    )
+    assert ok_item is not None
+    assert ok_item.status == "ok"
+
+    missing_item = check_gcp_credentials_project(
+        cpu_site, backend="local", env={"GOOGLE_APPLICATION_CREDENTIALS": str(tmp_path / "nope.json")}
+    )
+    assert missing_item is not None
+    assert missing_item.status == "warning"

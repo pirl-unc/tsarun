@@ -11,11 +11,12 @@ Modeled after ``magnetar doctor`` and ``magnetar preflight``:
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -280,6 +281,87 @@ def run_doctor(binaries: Sequence[str] | None = None) -> PreflightReport:
     )
 
 
+def check_gcp_credentials_project(
+    site: SiteConfig,
+    *,
+    backend: str = "script",
+    env: Mapping[str, str] | None = None,
+) -> CheckItem | None:
+    """Verify ``GOOGLE_APPLICATION_CREDENTIALS`` does not target a different GCP project.
+
+    A stale service-account JSON exported in ``GOOGLE_APPLICATION_CREDENTIALS`` overrides
+    active ``gcloud`` Application Default Credentials and causes Nextflow ``google-batch``
+    or Cromwell ``GCPBATCH`` runs to fail with a project-mismatch error.
+
+    Parameters
+    ----------
+    site : SiteConfig
+        Active site configuration.
+    backend : str, optional
+        Execution backend (``"script"``, ``"local"``, ``"runplz"``). A project mismatch is
+        a blocker on ``"local"`` and a warning on non-executing or remote backends.
+    env : Mapping[str, str] or None, optional
+        Environment mapping to inspect (defaults to ``os.environ``).
+
+    Returns
+    -------
+    CheckItem or None
+        Structured preflight check result, or ``None`` when ``site`` is not GCP or
+        ``GOOGLE_APPLICATION_CREDENTIALS`` is unset.
+    """
+    if site.provider != "gcp":
+        return None
+    env_map = env if env is not None else os.environ
+    cred_path_str = str(env_map.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    if not cred_path_str:
+        return None
+    cred_path = Path(cred_path_str)
+    if not cred_path.is_file():
+        return CheckItem(
+            name="gcp_credentials",
+            kind="credentials",
+            status="warning",
+            detail=(
+                f"GOOGLE_APPLICATION_CREDENTIALS points to missing file {cred_path_str!r}; "
+                "unset it to fall back to active gcloud ADC"
+            ),
+            path=cred_path_str,
+        )
+    try:
+        payload = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return CheckItem(
+            name="gcp_credentials",
+            kind="credentials",
+            status="warning",
+            detail=f"GOOGLE_APPLICATION_CREDENTIALS is unreadable or invalid JSON ({exc})",
+            path=cred_path_str,
+        )
+    cred_project = str(
+        payload.get("project_id") or payload.get("quota_project_id") or ""
+    ).strip() if isinstance(payload, dict) else ""
+    if cred_project and cred_project != site.project:
+        sev = "blocker" if backend == "local" else "warning"
+        return CheckItem(
+            name="gcp_credentials",
+            kind="credentials",
+            status=sev,
+            detail=(
+                f"GOOGLE_APPLICATION_CREDENTIALS targets project {cred_project!r}, "
+                f"which differs from site.project {site.project!r}; "
+                "unset GOOGLE_APPLICATION_CREDENTIALS to use active gcloud ADC"
+            ),
+            path=cred_path_str,
+        )
+    return CheckItem(
+        name="gcp_credentials",
+        kind="credentials",
+        status="ok",
+        detail=f"GOOGLE_APPLICATION_CREDENTIALS compatible with project {site.project!r}",
+        path=cred_path_str,
+    )
+
+
 def run_preflight(
     plan: ExecutionPlan,
     case: PatientCase,
@@ -329,6 +411,13 @@ def run_preflight(
                 msg_rb = "GCP site has no results_bucket configured; cross-stage GCS output publication is disabled"
                 checks.append(CheckItem(name="results_bucket", kind="site", status="warning", detail=msg_rb))
                 warnings.append(msg_rb)
+            cred_check = check_gcp_credentials_project(site, backend=backend)
+            if cred_check is not None:
+                checks.append(cred_check)
+                if cred_check.status == "blocker":
+                    blockers.append(cred_check.detail)
+                elif cred_check.status == "warning":
+                    warnings.append(cred_check.detail)
 
     # 1. Required executables across planned steps (distinguishing controller vs worker steps on runplz)
     req_bins_all: dict[str, list[str]] = {}

@@ -43,6 +43,10 @@ VALID_SNAKEMAKE_EXECUTORS: tuple[str, ...] = ("local", "slurm", "googlebatch")
 VALID_CWL_RUNNERS: tuple[str, ...] = ("cwltool", "toil-cwl-runner")
 
 DEFAULT_GCP_RUNNER_IMAGE: str = "ghcr.io/pirl-unc/tsarun-runner:latest"
+DEFAULT_GCP_CPU_IMAGE_FAMILY: str = "ubuntu-2404-lts-amd64"
+DEFAULT_GCP_CPU_IMAGE_PROJECT: str = "ubuntu-os-cloud"
+DEFAULT_GCP_GPU_IMAGE_FAMILY: str = "ubuntu-accelerator-2404-amd64-with-nvidia-595"
+DEFAULT_GCP_GPU_IMAGE_PROJECT: str = "ubuntu-os-accelerator-images"
 
 _INDEX_SUFFIX_CANDIDATES: dict[str, tuple[str, ...]] = {
     ".bam": (".bai",),
@@ -236,6 +240,9 @@ class SiteConfig:
     spot: bool = True
     machine_type: str = ""
     gpu_type: str = ""
+    image_family: str = ""
+    image_project: str = ""
+    use_docker: bool = True
     boot_disk_gb: int = 200
     budget_usd: float | None = None
     max_parallel: int | None = None
@@ -427,6 +434,22 @@ class SiteConfig:
             return DEFAULT_GCP_RUNNER_IMAGE
         return "ubuntu:22.04"
 
+    def effective_image_family(self) -> str:
+        """Resolve GCE boot image family, avoiding deprecated Deep Learning VM families."""
+        if self.image_family:
+            return self.image_family
+        if self.provider == "gcp":
+            return DEFAULT_GCP_GPU_IMAGE_FAMILY if self.gpu_type else DEFAULT_GCP_CPU_IMAGE_FAMILY
+        return ""
+
+    def effective_image_project(self) -> str:
+        """Resolve GCE boot image project corresponding to :meth:`effective_image_family`."""
+        if self.image_project:
+            return self.image_project
+        if self.provider == "gcp":
+            return DEFAULT_GCP_GPU_IMAGE_PROJECT if self.gpu_type else DEFAULT_GCP_CPU_IMAGE_PROJECT
+        return ""
+
     def nextflow_work_dir(self, sample_id: str = "", experiment_name: str = "") -> str:
         """Return the Nextflow ``workDir`` URI or path for a run."""
         slug_parts = [p for p in (sample_id, experiment_name) if p]
@@ -557,6 +580,8 @@ class SiteConfig:
         budget_val = float(budget_raw) if budget_raw is not None and str(budget_raw).strip() != "" else None
         max_p_raw = data.get("max_parallel", comp_cfg.get("max_parallel"))
         max_p_val = int(max_p_raw) if max_p_raw is not None and str(max_p_raw).strip() != "" else None
+        raw_use_docker = data.get("use_docker", comp_cfg.get("use_docker", True))
+        use_docker_val = True if raw_use_docker is None else bool(raw_use_docker)
 
         provider = str(data.get("provider") or ("gcp" if data.get("project") else "local")).strip().lower()
         return cls(
@@ -578,6 +603,9 @@ class SiteConfig:
             spot=bool(data.get("spot", comp_cfg.get("spot", provider == "gcp"))),
             machine_type=str(data.get("machine_type") or comp_cfg.get("machine_type") or "").strip(),
             gpu_type=str(data.get("gpu_type") or comp_cfg.get("gpu_type") or "").strip(),
+            image_family=str(data.get("image_family") or comp_cfg.get("image_family") or "").strip(),
+            image_project=str(data.get("image_project") or comp_cfg.get("image_project") or "").strip(),
+            use_docker=use_docker_val,
             boot_disk_gb=int(data.get("boot_disk_gb") or comp_cfg.get("boot_disk_gb") or 200),
             budget_usd=budget_val,
             max_parallel=max_p_val,
@@ -643,6 +671,7 @@ class SiteConfig:
             "runplz_target": self.effective_runplz_target(),
             "container_profile": self.effective_container_profile(),
             "runner_image": self.effective_runner_image(),
+            "use_docker": self.use_docker,
             "spot": self.spot,
             "boot_disk_gb": self.boot_disk_gb,
             "executors": {
@@ -679,6 +708,10 @@ class SiteConfig:
             val = getattr(self, key)
             if val:
                 out[key] = val
+        if self.effective_image_family():
+            out["image_family"] = self.effective_image_family()
+        if self.effective_image_project():
+            out["image_project"] = self.effective_image_project()
         if self.fallback_zones:
             out["fallback_zones"] = list(self.fallback_zones)
         if self.no_address:
@@ -1099,6 +1132,8 @@ def wrap_shell_with_gcs_staging(
         "_tsarun_gcs_cp() {",
         "  if command -v gcloud >/dev/null 2>&1; then",
         '    gcloud storage cp "$@"',
+        "  elif [ -x /snap/bin/gcloud ]; then",
+        '    /snap/bin/gcloud storage cp "$@"',
         "  else",
         '    gsutil -m cp "$@"',
         "  fi",
