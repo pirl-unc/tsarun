@@ -1,0 +1,94 @@
+# Verified real-GCS HCC1395 multi-modality manifest on gs://igi-cell-line-genomics.
+# Zero placeholder URIs: covers Illumina WGS/RNA, PacBio HiFi WGS/Revio RNA, and ONT WGS/cDNA RNA.
+# Pairs with examples/hcc1395/experiment_hcc1395_cloud.yaml and --site examples/sites/gcp_lccc.yaml.
+sample_id: HCC1395
+cancer_type: BRCA
+genome: GRCh38
+ensembl_release: 115
+ensembl_releases: [87, 107, 110, 115]
+hla_alleles:
+  - HLA-A*29:02
+  - HLA-B*08:01
+  - HLA-B*45:01
+  - HLA-C*06:02
+  - HLA-C*07:01
+
+timepoints:
+  T0:
+    sample_name: HCC1395
+    datasets:
+      - sequencing: ILMN
+        role: tumor_dna
+        assay: WGS
+        data_source: PRJNA1279751_WGS
+        source_kind: raw_reads
+        sample_label: HCC1395_ilmn_wgs
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/prjna1279751/raw/dna/illumina_wgs/SRR34067889_1.fastq.gz
+        reads_2: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/prjna1279751/raw/dna/illumina_wgs/SRR34067889_2.fastq.gz
+      - sequencing: ILMN
+        role: normal_dna
+        assay: WGS
+        data_source: PRJNA1279751_WGS
+        source_kind: raw_reads
+        sample_label: HCC1395BL_ilmn_wgs
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395BL/prjna1279751/raw/dna/illumina_wgs/SRR34067890_1.fastq.gz
+        reads_2: gs://igi-cell-line-genomics/homo_sapiens/HCC1395BL/prjna1279751/raw/dna/illumina_wgs/SRR34067890_2.fastq.gz
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        data_source: DepMap_PRJNA1077632
+        source_kind: raw_reads
+        sample_label: HCC1395_ilmn_rna
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/depmap_prjna1077632/raw/rna/illumina_bulk/SRR28000137_1.fastq.gz
+        reads_2: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/depmap_prjna1077632/raw/rna/illumina_bulk/SRR28000137_2.fastq.gz
+      - sequencing: ILMN
+        role: tumor_rna
+        assay: RNA
+        data_source: WashU_Immuno_STAR
+        source_kind: aligned_reads
+        sample_label: HCC1395_ilmn_rna_bam
+        bam: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/washu_immuno/aligned/GRCh38/rna/illumina_bulk__star_kallisto_starfusion/alignments/left_align_indels.bam
+        bai: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/washu_immuno/aligned/GRCh38/rna/illumina_bulk__star_kallisto_starfusion/alignments/left_align_indels.bam.bai
+      - sequencing: PacBio
+        role: tumor_dna
+        assay: WGS
+        data_source: PacBio_2023Q2_HiFi
+        source_kind: aligned_reads
+        sample_label: HCC1395_hifi_wgs
+        bam: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/pacbio_2023q2/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/HCC1395.GRCh38.bam
+      - sequencing: PacBio
+        role: normal_dna
+        assay: WGS
+        data_source: PacBio_2023Q2_HiFi
+        source_kind: aligned_reads
+        sample_label: HCC1395BL_hifi_wgs
+        bam: gs://igi-cell-line-genomics/homo_sapiens/HCC1395BL/pacbio_2023q2/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/HCC1395-BL.GRCh38.bam
+      - sequencing: PacBio
+        role: tumor_rna
+        assay: IsoSeq
+        data_source: Castle_PRJNA1086849
+        source_kind: raw_reads
+        sample_label: HCC1395_revio_rna
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/castle_prjna1086849/raw/rna/pacbio_revio_fl_rna/SRR40571719.fastq.gz
+      - sequencing: ONT
+        role: tumor_dna
+        assay: WGS
+        data_source: Castle_PRJNA1086849
+        source_kind: raw_reads
+        sample_label: HCC1395_ont_wgs
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/castle_prjna1086849/raw/dna/ont_promethion_wgs/SRR28305167_1.fastq.gz
+      - sequencing: ONT
+        role: normal_dna
+        assay: WGS
+        data_source: Castle_PRJNA1086849
+        source_kind: raw_reads
+        sample_label: HCC1395BL_ont_wgs
+        reads_1: gs://igi-cell-line-genomics/homo_sapiens/HCC1395BL/castle_prjna1086849/raw/dna/ont_promethion_wgs/SRR28305166_1.fastq.gz
+      - sequencing: ONT
+        role: tumor_rna
+        assay: RNA
+        data_source: SEQC2_ONT_cDNA
+        source_kind: aligned_reads
+        sample_label: HCC1395_ont_cdna_rna
+        cram: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/seqc2/aligned/GRCh38/rna/ont_cdna__minimap2_ens115/HCC1395_SRR23456710_ont_cdna.cram
+        crai: gs://igi-cell-line-genomics/homo_sapiens/HCC1395/seqc2/aligned/GRCh38/rna/ont_cdna__minimap2_ens115/HCC1395_SRR23456710_ont_cdna.cram.crai

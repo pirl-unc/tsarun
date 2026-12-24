@@ -1,6 +1,6 @@
 """tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from .builders import (
     BuiltCommand,
@@ -96,9 +96,13 @@ from .rna import (
 from .runners import (
     ExecutionSummary,
     StepReceipt,
+    check_gcs_step_complete,
     execute_local,
     execute_runplz,
+    finalize_execution_summary,
     render_runplz_app,
+    run_cloud_dag,
+    run_dag_steps,
     write_script_bundle,
 )
 from .schedule import (
@@ -265,6 +269,7 @@ __all__ = [
     "build_verify_ms_command",
     "calibrate_rna_library",
     "check_gcp_credentials_project",
+    "check_gcs_step_complete",
     "check_local_input_file",
     "classify_execution_scope",
     "classify_sequencing_modality",
@@ -277,6 +282,7 @@ __all__ = [
     "extend_peptide_flanks_from_proteins",
     "filter_canonical_csq",
     "filter_peptides_for_predictor",
+    "finalize_execution_summary",
     "format_plus",
     "format_run_id",
     "format_short_schedule_banner",
@@ -309,6 +315,8 @@ __all__ = [
     "render_runplz_app",
     "resolve_pipeline_for_sequencing",
     "resolve_pipeline_id",
+    "run_cloud_dag",
+    "run_dag_steps",
     "run_doctor",
     "run_panel_selection",
     "run_preflight",
