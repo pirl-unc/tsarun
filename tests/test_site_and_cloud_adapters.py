@@ -429,7 +429,7 @@ def test_gcs_cross_stage_staging_sidecars_and_preflight_scope(tmp_path: Path) ->
     # Worker step with direct gs:// inputs localizes BAMs, .bai sidecars, reference FASTA, and rewrites CWL JSON
     cwl_step = by_id["s1_smaht_dac_t0_pacbio"]
     assert cwl_step.execution_scope == "worker"
-    assert "_tsarun_gcs_cp" in cwl_step.shell_command
+    assert "_tsarun_gcs cp" in cwl_step.shell_command
     assert ".bam.bai" in cwl_step.shell_command
     assert "GRCh38.d1.vd1.fa.fai" in cwl_step.shell_command
     assert "gs://pirl-tsarun-results/COLO829/gcs_staging_test/steps/s1_smaht_dac_t0_pacbio/" in cwl_step.shell_command
@@ -603,10 +603,10 @@ def test_gcp_boot_image_defaults_snap_gcloud_and_credentials_preflight(tmp_path:
     assert "image_project='my-custom-project'" in rp_src
     assert "use_docker=False" in rp_src
 
-    # Ubuntu GCE snap gcloud fallback is emitted inside _tsarun_gcs_cp
+    # Ubuntu GCE snap gcloud fallback is emitted inside unified _tsarun_gcs
     cwl_step = plan.step_map()["s1_smaht_dac_t0_pacbio"]
     assert "elif [ -x /snap/bin/gcloud ]; then" in cwl_step.shell_command
-    assert '/snap/bin/gcloud storage cp "$@"' in cwl_step.shell_command
+    assert '/snap/bin/gcloud storage "$sub" "$@"' in cwl_step.shell_command
 
     # GOOGLE_APPLICATION_CREDENTIALS project-mismatch detection
     wrong_sa = tmp_path / "wrong_project.json"
@@ -640,3 +640,60 @@ def test_gcp_boot_image_defaults_snap_gcloud_and_credentials_preflight(tmp_path:
     )
     assert missing_item is not None
     assert missing_item.status == "warning"
+
+
+def test_real_lccc_gcp_manifests_and_magnetar_private_vpc_passthrough(tmp_path: Path) -> None:
+    from tsarun.site import build_magnetar_runtime_profile
+
+    lccc = SiteConfig.from_file(EXAMPLES / "sites/gcp_lccc.yaml")
+    assert lccc.provider == "gcp"
+    assert lccc.project == "lccc-rubinsteyn-vincent-labs"
+    assert lccc.no_address is True
+    assert lccc.iap_tunnel is True
+    assert lccc.use_docker is False
+    assert lccc.effective_wdl_executor() == "miniwdl"
+
+    prof = build_magnetar_runtime_profile(lccc)
+    assert prof["gcp_project"] == "lccc-rubinsteyn-vincent-labs"
+    assert prof["gcp_zone"] == "us-east1-b"
+    assert prof["gcp_network"] == lccc.network
+    assert prof["gcp_subnet"] == lccc.subnet
+    assert prof["gcp_no_address"] is True
+    assert prof["gcp_iap_tunnel"] is True
+    assert prof["gcp_service_account"] == lccc.service_account
+    assert prof["gcp_scopes"] == "storage-rw"
+    assert prof["gcp_spot"] is True
+    assert prof["gcp_spot_fallback_to_on_demand"] is True
+    assert prof["gcp_fallback_zones"] == ["us-east1-c", "us-east1-d"]
+
+    # Zero placeholder URIs in site or real COLO829 / HCC1395 LCCC manifests
+    for rel in (
+        "sites/gcp_lccc.yaml",
+        "colo829/case_colo829_gcp_lccc.yaml",
+        "hcc1395/case_hcc1395_gcp_lccc.yaml",
+    ):
+        txt = (EXAMPLES / rel).read_text(encoding="utf-8")
+        assert "pirl-omics-" not in txt
+        assert "pirl-tsarun-" not in txt
+
+    # Both COLO829 and HCC1395 real-GCS manifests plan cleanly and generate valid thin runplz_app.py
+    hcc_case = PatientCase.from_file(EXAMPLES / "hcc1395/case_hcc1395_gcp_lccc.yaml")
+    hcc_exp = ExperimentSpec.from_file(EXAMPLES / "hcc1395/experiment_hcc1395_cloud.yaml")
+    hcc_plan = plan_experiment(hcc_case, hcc_exp, out_dir=tmp_path / "hcc", site=lccc)
+    assert validate_plan_provenance(hcc_plan, hcc_case) == []
+    assert len(hcc_plan.steps) >= 10
+    hcc_bundle = write_script_bundle(hcc_plan, out_dir=tmp_path / "hcc", case=hcc_case, site=lccc)
+    hcc_rp = Path(hcc_bundle.runplz_script).read_text(encoding="utf-8")
+    compile(hcc_rp, "hcc_runplz_app.py", "exec")
+    assert "from tsarun.runners import run_cloud_dag" in hcc_rp
+    assert "no_address=True" in hcc_rp
+    assert "iap_tunnel=True" in hcc_rp
+    assert "use_docker=False" in hcc_rp
+
+    colo_case = PatientCase.from_file(EXAMPLES / "colo829/case_colo829_gcp_lccc.yaml")
+    colo_exp = ExperimentSpec.from_file(EXAMPLES / "colo829/experiment_colo829_cloud.yaml")
+    colo_plan = plan_experiment(colo_case, colo_exp, out_dir=tmp_path / "colo", site=lccc)
+    assert validate_plan_provenance(colo_plan, colo_case) == []
+    assert len(colo_plan.steps) >= 5
+    colo_bundle = write_script_bundle(colo_plan, out_dir=tmp_path / "colo", case=colo_case, site=lccc)
+    compile(Path(colo_bundle.runplz_script).read_text(encoding="utf-8"), "colo_runplz_app.py", "exec")

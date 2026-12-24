@@ -1,0 +1,40 @@
+# Full HCC1395 multi-pipeline cloud experiment (Illumina + PacBio + ONT) for GCP LCCC.
+# Pairs with examples/hcc1395/case_hcc1395_gcp_lccc.yaml and --site examples/sites/gcp_lccc.yaml.
+name: hcc1395_full_cloud_superset
+profile: docker
+mhc_predictor: mhcflurry
+include_precomputed_tsa: false
+run_tsamerge: true
+
+compute:
+  target: gcp-c3-standard-16
+  max_parallel: 6
+  budget_usd: 100.0
+  continue_on_error: true
+  allow_partial_merge: true
+
+matrix:
+  timepoint_groups:
+    - [T0]
+  sequencing_groups:
+    - [ILMN]
+    - [PacBio]
+    - [ONT]
+    - [ILMN, PacBio]
+  native_tsa_pipelines:
+    - lens
+    - nextneopi
+  genomics:
+    - magnetar
+    - nf-core/sarek
+    - smaht-dac
+    - immunonx
+    - nexus
+    - nf-core/pacsomatic
+  orf_methods:
+    - varcode
+    - varcode+oncoref
+    - isovar
+    - exacto
+  epitope_methods:
+    - topiary

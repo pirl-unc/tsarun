@@ -1011,12 +1011,21 @@ def build_magnetar_runtime_profile(site: SiteConfig) -> dict[str, Any]:
     if site.gpu_type:
         profile["gpu_model"] = site.gpu_type
     if site.provider == "gcp":
-        if site.project:
-            profile["gcp_project"] = site.project
-        if site.zone:
-            profile["gcp_zone"] = site.zone
-        if site.results_bucket:
-            profile["handoff_root"] = f"{site.results_bucket.rstrip('/')}/magnetar-handoff"
+        gcp_fields = {
+            "gcp_project": site.project,
+            "gcp_zone": site.zone,
+            "gcp_network": site.network,
+            "gcp_subnet": site.subnet,
+            "gcp_service_account": site.service_account,
+            "gcp_scopes": site.scopes,
+            "gcp_no_address": True if site.no_address else None,
+            "gcp_iap_tunnel": True if site.iap_tunnel else None,
+            "gcp_spot": True if site.spot else None,
+            "gcp_spot_fallback_to_on_demand": True if (site.spot and site.spot_fallback_to_on_demand) else None,
+            "gcp_fallback_zones": list(site.fallback_zones) or None,
+            "handoff_root": f"{site.results_bucket.rstrip('/')}/magnetar-handoff" if site.results_bucket else None,
+        }
+        profile.update({k: v for k, v in gcp_fields.items() if v})
     elif site.provider == "slurm":
         profile["slurm_runtime"] = site.slurm_runtime
         if site.slurm_partition:
@@ -1117,14 +1126,14 @@ def gcs_step_resume_guard_script(
     lines = [
         f"# --- tsarun GCS atomic _SUCCESS resume guard ({step_id}) ---",
         'if [ "${TSARUN_NO_RESUME:-0}" != "1" ]; then',
-        f"  _TSARUN_MARKER_JSON=$(_tsarun_gcs_cat {shlex.quote(marker_uri)} 2>/dev/null || true)",
+        f"  _TSARUN_MARKER_JSON=$(_tsarun_gcs cat {shlex.quote(marker_uri)} 2>/dev/null || true)",
         '  if [ -n "${_TSARUN_MARKER_JSON}" ] && printf "%s" "${_TSARUN_MARKER_JSON}" | '
         f"python3 -c {shlex.quote(verify_py)} {shlex.quote(step_id)} {shlex.quote(command_sha256)}; then",
         "    _TSARUN_ALL_REMOTE_OK=1",
     ]
     for r_uri in remote_uris:
         lines.append(
-            f"    if ! _tsarun_gcs_ls {shlex.quote(r_uri)} >/dev/null 2>&1; then _TSARUN_ALL_REMOTE_OK=0; fi"
+            f"    if ! _tsarun_gcs ls {shlex.quote(r_uri)} >/dev/null 2>&1; then _TSARUN_ALL_REMOTE_OK=0; fi"
         )
     lines.extend(
         [
@@ -1151,7 +1160,7 @@ def gcs_step_success_script(
     for l_path, r_uri in uploads:
         lines.append(
             f'if [ -e {shlex.quote(l_path)} ]; then '
-            f"_tsarun_gcs_cp -r {shlex.quote(l_path)} {shlex.quote(r_uri)}; fi"
+            f"_tsarun_gcs cp -r {shlex.quote(l_path)} {shlex.quote(r_uri)}; fi"
         )
     if marker_uri:
         manifest_py = (
@@ -1180,7 +1189,7 @@ def gcs_step_success_script(
                 f'TSARUN_SUCCESS_TMP="${{TSARUN_STEP_STAGE}}/{step_id}._SUCCESS.json"',
                 f"python3 -c {shlex.quote(manifest_py)} {shlex.quote(step_id)} "
                 f"{shlex.quote(command_sha256)} \"${{TSARUN_SUCCESS_TMP}}\" {shlex.quote(pairs_json)}",
-                f'_tsarun_gcs_cp "${{TSARUN_SUCCESS_TMP}}" {shlex.quote(marker_uri)}',
+                f'_tsarun_gcs cp "${{TSARUN_SUCCESS_TMP}}" {shlex.quote(marker_uri)}',
             ]
         )
     return lines
@@ -1245,31 +1254,16 @@ def wrap_shell_with_gcs_staging(
         "# --- tsarun GCS cross-stage artifact staging ---",
         'TSARUN_STAGE_ROOT="${TSARUN_STAGE_DIR:-${RUNPLZ_SCRATCH:-/tmp/tsarun_stage}}"',
         f'TSARUN_STEP_STAGE="${{TSARUN_STAGE_ROOT}}/{step_id}"',
-        "_tsarun_gcs_cp() {",
+        "_tsarun_gcs() {",
+        '  local sub="$1"; shift',
         "  if command -v gcloud >/dev/null 2>&1; then",
-        '    gcloud storage cp "$@"',
+        '    gcloud storage "$sub" "$@"',
         "  elif [ -x /snap/bin/gcloud ]; then",
-        '    /snap/bin/gcloud storage cp "$@"',
-        "  else",
+        '    /snap/bin/gcloud storage "$sub" "$@"',
+        '  elif [ "$sub" = "cp" ]; then',
         '    gsutil -m cp "$@"',
-        "  fi",
-        "}",
-        "_tsarun_gcs_cat() {",
-        "  if command -v gcloud >/dev/null 2>&1; then",
-        '    gcloud storage cat "$@"',
-        "  elif [ -x /snap/bin/gcloud ]; then",
-        '    /snap/bin/gcloud storage cat "$@"',
         "  else",
-        '    gsutil cat "$@"',
-        "  fi",
-        "}",
-        "_tsarun_gcs_ls() {",
-        "  if command -v gcloud >/dev/null 2>&1; then",
-        '    gcloud storage ls "$@"',
-        "  elif [ -x /snap/bin/gcloud ]; then",
-        '    /snap/bin/gcloud storage ls "$@"',
-        "  else",
-        '    gsutil ls "$@"',
+        '    gsutil "$sub" "$@"',
         "  fi",
         "}",
     ]
@@ -1291,8 +1285,8 @@ def wrap_shell_with_gcs_staging(
                 f"# --- Sync Nextflow .nextflow/cache for -resume ({step_id}) ---",
                 'mkdir -p "${TSARUN_STEP_STAGE}/nf_cache"',
                 'export NXF_CACHE_DIR="${TSARUN_STEP_STAGE}/nf_cache"',
-                f'_tsarun_gcs_cp -r {shlex.quote(nf_cache_prefix + "/*")} "${{NXF_CACHE_DIR}}/" 2>/dev/null || true',
-                f"_tsarun_sync_nf_cache() {{ _tsarun_gcs_cp -r \"${{NXF_CACHE_DIR}}/*\" {shlex.quote(nf_cache_prefix + '/')} 2>/dev/null || true; }}",
+                f'_tsarun_gcs cp -r {shlex.quote(nf_cache_prefix + "/*")} "${{NXF_CACHE_DIR}}/" 2>/dev/null || true',
+                f"_tsarun_sync_nf_cache() {{ _tsarun_gcs cp -r \"${{NXF_CACHE_DIR}}/*\" {shlex.quote(nf_cache_prefix + '/')} 2>/dev/null || true; }}",
                 "trap _tsarun_sync_nf_cache EXIT",
             ]
         )
@@ -1310,13 +1304,13 @@ def wrap_shell_with_gcs_staging(
             staged_map[gcs_uri] = local_expr
             staged_fnames[gcs_uri] = fname
             lines.append(
-                f'if [ ! -e "{local_expr}" ]; then _tsarun_gcs_cp {shlex.quote(gcs_uri)} "{local_expr}"; fi'
+                f'if [ ! -e "{local_expr}" ]; then _tsarun_gcs cp {shlex.quote(gcs_uri)} "{local_expr}"; fi'
             )
             for idx_uri in index_sidecar_uris(gcs_uri):
                 idx_name = Path(idx_uri.split("://", 1)[1]).name
                 idx_local = f"${{TSARUN_STEP_STAGE}}/inputs/{idx_name}"
                 lines.append(
-                    f'if [ ! -e "{idx_local}" ]; then _tsarun_gcs_cp {shlex.quote(idx_uri)} "{idx_local}" 2>/dev/null || true; fi'
+                    f'if [ ! -e "{idx_local}" ]; then _tsarun_gcs cp {shlex.quote(idx_uri)} "{idx_local}" 2>/dev/null || true; fi'
                 )
             # Replace both shlex-quoted and raw occurrences of gcs_uri cleanly
             quoted_uri = shlex.quote(gcs_uri)
@@ -1358,14 +1352,14 @@ def wrap_shell_with_gcs_staging(
         lines.append(
             f'if [ ! -e {shlex.quote(local_target)} ]; then '
             f"mkdir -p {shlex.quote(parent_dir)} && "
-            f"_tsarun_gcs_cp -r {shlex.quote(remote_uri)} {shlex.quote(local_target)}; fi"
+            f"_tsarun_gcs cp -r {shlex.quote(remote_uri)} {shlex.quote(local_target)}; fi"
         )
         for idx_uri in index_sidecar_uris(remote_uri):
             idx_ext = idx_uri[len(remote_uri) :]
             idx_local = f"{local_target}{idx_ext}"
             lines.append(
                 f'if [ ! -e {shlex.quote(idx_local)} ]; then '
-                f"_tsarun_gcs_cp {shlex.quote(idx_uri)} {shlex.quote(idx_local)} 2>/dev/null || true; fi"
+                f"_tsarun_gcs cp {shlex.quote(idx_uri)} {shlex.quote(idx_local)} 2>/dev/null || true; fi"
             )
 
     lines.append("")

@@ -6,10 +6,12 @@ import concurrent.futures
 import hashlib
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -107,94 +109,302 @@ class ExecutionSummary:
         return out
 
 
+def _fmt_kwargs(opts: Mapping[str, Any]) -> str:
+    return ", ".join(f"{k}={v!r}" for k, v in opts.items() if v is not None)
+
+
 def _render_runplz_backend_config(site: SiteConfig | None, target_backend: str) -> tuple[list[str], list[str]]:
     """Build ``runplz`` config imports and ``App(...)`` keyword arguments for a target backend."""
-    imports: list[str] = []
-    app_kwargs: list[str] = []
     eff = target_backend.strip().lower()
-
     if eff == "gcp" or (site is not None and site.provider == "gcp" and eff in {"", "gcp"}):
-        imports.append("GcpConfig")
-        gcp_args: list[str] = []
+        opts: dict[str, Any] = {}
         if site is not None:
-            if site.project:
-                gcp_args.append(f"project={site.project!r}")
-            if site.zone:
-                gcp_args.append(f"zone={site.zone!r}")
-            if site.machine_type:
-                gcp_args.append(f"machine_type={site.machine_type!r}")
-            img_family = site.effective_image_family()
-            if img_family:
-                gcp_args.append(f"image_family={img_family!r}")
-            img_project = site.effective_image_project()
-            if img_project:
-                gcp_args.append(f"image_project={img_project!r}")
-            gcp_args.append(f"use_docker={bool(site.use_docker)!r}")
-            if site.boot_disk_gb:
-                gcp_args.append(f"boot_disk_gb={site.boot_disk_gb}")
-            if site.network:
-                gcp_args.append(f"network={site.network!r}")
-            if site.subnet:
-                gcp_args.append(f"subnet={site.subnet!r}")
-            if site.no_address:
-                gcp_args.append("no_address=True")
-            if site.iap_tunnel:
-                gcp_args.append("iap_tunnel=True")
-            if site.service_account:
-                gcp_args.append(f"service_account={site.service_account!r}")
-            if site.scopes:
-                gcp_args.append(f"scopes={site.scopes!r}")
-            gcp_args.append(f"spot={bool(site.spot)!r}")
-            if site.spot and site.spot_fallback_to_on_demand:
-                gcp_args.append("spot_fallback_to_on_demand=True")
-            if site.fallback_zones:
-                gcp_args.append(f"fallback_zones={site.fallback_zones!r}")
-        app_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
-    elif eff == "slurm" or (site is not None and site.provider == "slurm" and eff in {"", "slurm"}):
-        imports.append("SlurmConfig")
-        slurm_args: list[str] = []
-        if site is not None:
-            if site.slurm_host:
-                slurm_args.append(f"host={site.slurm_host!r}")
-            if site.slurm_partition:
-                slurm_args.append(f"partition={site.slurm_partition!r}")
-            if site.slurm_gpu_partition:
-                slurm_args.append(f"gpu_partition={site.slurm_gpu_partition!r}")
-            if site.slurm_account:
-                slurm_args.append(f"account={site.slurm_account!r}")
-            if site.slurm_runtime:
-                slurm_args.append(f"runtime={site.slurm_runtime!r}")
-            if site.slurm_sif_cache:
-                slurm_args.append(f"sif_cache_dir={site.slurm_sif_cache!r}")
-            if site.scratch_dir:
-                slurm_args.append(f"work_dir={site.scratch_dir!r}")
-        app_kwargs.append(f"slurm_config=SlurmConfig({', '.join(slurm_args)})")
-    elif eff == "aws":
-        imports.append("AwsConfig")
-        aws_args: list[str] = []
-        if site is not None:
-            if site.aws_region:
-                aws_args.append(f"region={site.aws_region!r}")
-            if site.aws_key_name:
-                aws_args.append(f"key_name={site.aws_key_name!r}")
-            if site.boot_disk_gb:
-                aws_args.append(f"volume_gb={site.boot_disk_gb}")
-            aws_args.append(f"spot={bool(site.spot)!r}")
-        app_kwargs.append(f"aws_config=AwsConfig({', '.join(aws_args)})")
-    elif eff == "brev":
-        imports.append("BrevConfig")
-        app_kwargs.append("brev_config=BrevConfig(auto_create_instances=True)")
-    elif eff == "modal":
-        imports.append("ModalConfig")
-        app_kwargs.append("modal_config=ModalConfig()")
-    elif eff == "colab":
-        imports.append("ColabConfig")
-        app_kwargs.append("colab_config=ColabConfig(high_mem=True)")
-    elif eff == "ssh":
-        imports.append("SshConfig")
-        app_kwargs.append("ssh_config=SshConfig()")
+            opts = {
+                "project": site.project or None,
+                "zone": site.zone or None,
+                "machine_type": site.machine_type or None,
+                "image_family": site.effective_image_family() or None,
+                "image_project": site.effective_image_project() or None,
+                "use_docker": bool(site.use_docker),
+                "boot_disk_gb": site.boot_disk_gb or None,
+                "network": site.network or None,
+                "subnet": site.subnet or None,
+                "no_address": True if site.no_address else None,
+                "iap_tunnel": True if site.iap_tunnel else None,
+                "service_account": site.service_account or None,
+                "scopes": site.scopes or None,
+                "spot": bool(site.spot),
+                "spot_fallback_to_on_demand": True if (site.spot and site.spot_fallback_to_on_demand) else None,
+                "fallback_zones": site.fallback_zones or None,
+            }
+        return ["GcpConfig"], [f"gcp_config=GcpConfig({_fmt_kwargs(opts)})"]
+    if eff == "slurm" or (site is not None and site.provider == "slurm" and eff in {"", "slurm"}):
+        opts = {} if site is None else {
+            "host": site.slurm_host or None,
+            "partition": site.slurm_partition or None,
+            "gpu_partition": site.slurm_gpu_partition or None,
+            "account": site.slurm_account or None,
+            "runtime": site.slurm_runtime or None,
+            "sif_cache_dir": site.slurm_sif_cache or None,
+            "work_dir": site.scratch_dir or None,
+        }
+        return ["SlurmConfig"], [f"slurm_config=SlurmConfig({_fmt_kwargs(opts)})"]
+    if eff == "aws":
+        opts = {} if site is None else {
+            "region": site.aws_region or None,
+            "key_name": site.aws_key_name or None,
+            "volume_gb": site.boot_disk_gb or None,
+            "spot": bool(site.spot),
+        }
+        return ["AwsConfig"], [f"aws_config=AwsConfig({_fmt_kwargs(opts)})"]
+    simple = {
+        "brev": ("BrevConfig", "brev_config=BrevConfig(auto_create_instances=True)"),
+        "modal": ("ModalConfig", "modal_config=ModalConfig()"),
+        "colab": ("ColabConfig", "colab_config=ColabConfig(high_mem=True)"),
+        "ssh": ("SshConfig", "ssh_config=SshConfig()"),
+    }
+    if eff in simple:
+        cls_name, kw = simple[eff]
+        return [cls_name], [kw]
+    return [], []
 
-    return imports, app_kwargs
+
+def check_gcs_step_complete(
+    step_id: str,
+    marker_uri: str,
+    expected_sha: str,
+    remote_uris: Sequence[str],
+) -> bool:
+    """Return ``True`` when a step's atomic GCS ``_SUCCESS.json`` and outputs are intact."""
+    if not marker_uri or not remote_uris:
+        return False
+    cli = (
+        ["gcloud", "storage"] if shutil.which("gcloud")
+        else ["/snap/bin/gcloud", "storage"] if Path("/snap/bin/gcloud").is_file()
+        else ["gsutil"] if shutil.which("gsutil")
+        else None
+    )
+    if cli is None:
+        return False
+    cat_res = subprocess.run([*cli, "cat", marker_uri], capture_output=True, text=True, check=False)
+    if cat_res.returncode != 0 or not cat_res.stdout.strip():
+        return False
+    try:
+        doc = json.loads(cat_res.stdout)
+    except ValueError:
+        return False
+    if doc.get("schema") != "tsarun.gcs_step_success.v1" or doc.get("step_id") != step_id:
+        return False
+    if expected_sha and doc.get("command_sha256") != expected_sha:
+        return False
+    return all(
+        subprocess.run([*cli, "ls", uri], capture_output=True, text=True, check=False).returncode == 0
+        for uri in remote_uris
+    )
+
+
+def run_dag_steps(
+    step_ids: Sequence[str],
+    depends_on: Mapping[str, Sequence[str]],
+    *,
+    submit_step: Callable[[str], Any],
+    is_done: Callable[[Any], bool],
+    collect_result: Callable[[str, Any, float], StepReceipt],
+    check_cache: Callable[[str, bool], tuple[bool, str, str]] | None = None,
+    on_partial_merge: Callable[[str, list[str], set[str]], tuple[bool, str]] | None = None,
+    on_receipt: Callable[[StepReceipt], None] | None = None,
+    command_for: Callable[[str], str] | None = None,
+    max_parallel: int = 4,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
+    tsamerge_step_id: str = "",
+    poll_interval_s: float = 0.2,
+) -> tuple[dict[str, StepReceipt], set[str], set[str]]:
+    """Run the unified dependency-driven DAG scheduler shared by local and cloud backends.
+
+    Returns ``(receipts_by_id, succeeded_step_ids, failed_or_blocked_step_ids)``.
+    """
+    step_set = set(step_ids)
+    pending, succeeded, executed, failed = list(step_ids), set[str](), set[str](), set[str]()
+    receipts: dict[str, StepReceipt] = {}
+    in_flight: dict[str, tuple[Any, float]] = {}
+    limit = max(1, int(max_parallel))
+    halted = False
+
+    def record(rec: StepReceipt) -> None:
+        receipts[rec.step_id] = rec
+        if on_receipt is not None:
+            on_receipt(rec)
+
+    def cmd_of(sid: str) -> str:
+        return command_for(sid) if command_for is not None else ""
+
+    def block(sid: str, message: str) -> None:
+        pending.remove(sid)
+        failed.add(sid)
+        record(StepReceipt(step_id=sid, status="blocked", returncode=-1, command=cmd_of(sid), message=message))
+
+    while pending or in_flight:
+        made_progress = True
+        while made_progress and not halted:
+            made_progress = False
+            for sid in list(pending):
+                deps = [d for d in depends_on.get(sid, ()) if d in step_set]
+                failed_deps = [d for d in deps if d in failed]
+                is_pm = allow_partial_merge and sid == tsamerge_step_id
+                if failed_deps:
+                    if is_pm:
+                        if any(d not in succeeded and d not in failed for d in deps):
+                            continue
+                        if on_partial_merge is not None:
+                            can_merge, block_msg = on_partial_merge(sid, failed_deps, succeeded)
+                            if not can_merge:
+                                block(sid, block_msg)
+                                made_progress = True
+                                continue
+                    else:
+                        block(sid, f"Blocked by failed upstream step(s): {', '.join(failed_deps)}")
+                        made_progress = True
+                        continue
+
+                if any(d not in succeeded and not (is_pm and d in failed) for d in deps):
+                    continue
+
+                if check_cache is not None:
+                    hit, cache_status, cache_msg = check_cache(sid, any(d in executed for d in deps))
+                    if hit:
+                        pending.remove(sid)
+                        succeeded.add(sid)
+                        record(StepReceipt(step_id=sid, status=cache_status, returncode=0, command=cmd_of(sid), message=cache_msg))
+                        made_progress = True
+                        continue
+
+                if len(in_flight) >= limit:
+                    continue
+                pending.remove(sid)
+                in_flight[sid] = (submit_step(sid), time.monotonic())
+                made_progress = True
+
+        if not in_flight:
+            if halted:
+                for sid in list(pending):
+                    block(sid, "Stopped after upstream failure (continue_on_error=False)")
+            break
+
+        if all(isinstance(h, concurrent.futures.Future) for h, _ in in_flight.values()):
+            done_futs, _ = concurrent.futures.wait(
+                [h for h, _ in in_flight.values()], return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            done_sids = [sid for sid, (h, _) in in_flight.items() if h in done_futs]
+        else:
+            done_sids = [sid for sid, (h, _) in in_flight.items() if is_done(h)]
+            if not done_sids:
+                time.sleep(poll_interval_s)
+                continue
+
+        for sid in done_sids:
+            handle, started = in_flight.pop(sid)
+            rec = collect_result(sid, handle, round(time.monotonic() - started, 3))
+            record(rec)
+            if rec.status in {"succeeded", "skipped_existing", "cached"}:
+                succeeded.add(sid)
+                if rec.status == "succeeded":
+                    executed.add(sid)
+            else:
+                failed.add(sid)
+                if not continue_on_error:
+                    halted = True
+
+    return receipts, succeeded, failed
+
+
+def run_cloud_dag(
+    step_order: Sequence[str],
+    step_meta: Mapping[str, Mapping[str, Any]],
+    step_funcs: Mapping[str, Any],
+    *,
+    gather_fn: Callable[[list[Any]], list[Any]],
+    resume: bool = True,
+    continue_on_error: bool = True,
+    allow_partial_merge: bool = False,
+    max_parallel: int = 4,
+    tsamerge_step_id: str = "",
+    receipts_path: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Execute a generated ``runplz`` DAG via :func:`run_dag_steps` with GCS resume and live receipts."""
+    if not step_order:
+        return {}
+    raw_receipts: dict[str, dict[str, Any]] = {}
+    depends_on = {sid: tuple(step_meta[sid].get("depends_on") or ()) for sid in step_order}
+
+    def persist(rec: StepReceipt) -> None:
+        raw_receipts[rec.step_id] = {
+            "step_id": rec.step_id,
+            "scope": str(step_meta[rec.step_id].get("scope") or "worker"),
+            "status": rec.status,
+            "returncode": None if rec.status == "blocked" else rec.returncode,
+            "duration_sec": rec.duration_sec,
+            "message": rec.message,
+        }
+        if receipts_path:
+            p = Path(receipts_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(raw_receipts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            tmp.replace(p)
+
+    def check_gcs_cache(sid: str, upstream_reran: bool) -> tuple[bool, str, str]:
+        if not resume or upstream_reran:
+            return False, "", ""
+        meta = step_meta[sid]
+        marker = str(meta.get("marker_uri") or "")
+        ok = check_gcs_step_complete(
+            sid, marker, str(meta.get("command_sha256") or ""), list(meta.get("remote_outputs") or ())
+        )
+        return (True, "cached", f"GCS _SUCCESS.json verified ({marker})") if ok else (False, "", "")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_parallel))) as ctrl_pool:
+        def submit_one(sid: str) -> tuple[str, Any]:
+            fn = step_funcs[sid]
+            if str(step_meta[sid].get("scope") or "worker") == "controller":
+                return "controller", ctrl_pool.submit(fn)
+            return "worker", fn.spawn()
+
+        def handle_done(tagged: tuple[str, Any]) -> bool:
+            kind, handle = tagged
+            raw = handle if kind == "controller" else getattr(handle, "_future", None)
+            return raw is None or bool(raw.done())
+
+        def collect_one(sid: str, tagged: tuple[str, Any], elapsed: float) -> StepReceipt:
+            kind, handle = tagged
+            try:
+                res = handle.result() if kind == "controller" else gather_fn([handle])[0]
+                rc = int(res.get("returncode", 0)) if isinstance(res, dict) else 0
+                msg = str(res.get("message", "")) if isinstance(res, dict) else ""
+                dur = float(res.get("duration_sec", elapsed)) if isinstance(res, dict) else elapsed
+            except Exception as exc:
+                rc = int(getattr(exc, "exit_code", None) or 1)
+                msg, dur = f"{type(exc).__name__}: {exc}", elapsed
+            return StepReceipt(step_id=sid, status="succeeded" if rc == 0 else "failed", returncode=rc, duration_sec=dur, message=msg)
+
+        _, _, failed = run_dag_steps(
+            step_order,
+            depends_on,
+            submit_step=submit_one,
+            is_done=handle_done,
+            collect_result=collect_one,
+            check_cache=check_gcs_cache,
+            on_receipt=persist,
+            max_parallel=max_parallel,
+            continue_on_error=continue_on_error,
+            allow_partial_merge=allow_partial_merge,
+            tsamerge_step_id=tsamerge_step_id,
+            poll_interval_s=0.5,
+        )
+
+    if failed:
+        raise RuntimeError(f"tsarun cloud DAG finished with {len(failed)} failed/blocked step(s): {sorted(failed)}")
+    return raw_receipts
 
 
 def render_runplz_app(
@@ -209,19 +419,13 @@ def render_runplz_app(
     max_parallel: int | None = None,
     receipts_path: str = "",
 ) -> str:
-    """Generate a durable, dependency-driven ``runplz`` Python DAG module.
+    """Generate a thin declarative ``runplz`` DAG module backed by :func:`run_cloud_dag`.
 
     Worker-scoped steps (Tier-A Python, container, CWL, local Snakemake/miniwdl) are decorated
-    with ``@app.function(...)`` using typed ``Retries(...)`` escalation (RAM, disk, timeout, and
-    Spot -> on-demand fallback) and raise classified ``runplz.errors`` exceptions on failure.
-    Controller-scoped steps (Magnetar/OpenVax, Nextflow ``google-batch``/``slurm``, Cromwell
-    ``GCPBATCH``, Snakemake ``googlebatch``/``slurm``) execute directly on the controller host
-    without container double-wrapping.
-
-    The generated ``main()`` executes steps in dependency-driven order (without rigid wave
-    barriers), skips steps whose atomic GCS ``_SUCCESS.json`` marker matches ``command_sha256``
-    before provisioning a VM, isolates per-step failures under ``continue_on_error`` /
-    ``allow_partial_merge``, and writes live step receipts to ``receipts_path``.
+    with ``@app.function(...)`` using typed ``Retries(...)`` escalation and a tiny self-contained
+    ``_run_step_shell`` helper (stdlib + ``runplz.errors`` only, so arbitrary third-party images
+    do not need ``tsarun`` installed). Controller ``main()`` delegates scheduling, GCS resume,
+    failure isolation, and receipt persistence to :func:`run_cloud_dag`.
     """
     eff_target = (
         target_backend or (site.effective_runplz_target() if site is not None else "") or "local"
@@ -234,15 +438,11 @@ def render_runplz_app(
 
     app_args = [f'"tsarun-{plan.sample_id}-{plan.experiment_name}"', *app_kwargs]
     lines = [
-        '"""Auto-generated durable runplz DAG module for tsarun execution plan (scope-aware, GCS-resumable)."""',
+        '"""Auto-generated thin runplz DAG manifest delegating orchestration to tsarun.runners.run_cloud_dag."""',
         "",
         "from __future__ import annotations",
         "",
-        "import concurrent.futures",
-        "import json",
         "import os",
-        "import pathlib",
-        "import shutil",
         "import subprocess",
         "import sys",
         "import time",
@@ -250,83 +450,28 @@ def render_runplz_app(
         f"from runplz import {', '.join(runplz_imports)}",
         "",
         f"app = App({', '.join(app_args)})",
+        f"RESUME = {bool(resume)!r}",
         "",
         "",
         "def _run_step_shell(step_id: str, script: str, *, raise_classified: bool) -> dict[str, object]:",
         "    t0 = time.monotonic()",
-        '    env = dict(os.environ)',
+        "    env = dict(os.environ)",
         '    if not RESUME:',
         '        env["TSARUN_NO_RESUME"] = "1"',
-        "    proc = subprocess.run(",
-        '        ["bash", "-euo", "pipefail", "-c", script],',
-        "        stderr=subprocess.PIPE,",
-        "        text=True,",
-        "        env=env,",
-        "        check=False,",
-        "    )",
-        "    elapsed = round(time.monotonic() - t0, 3)",
+        '    proc = subprocess.run(["bash", "-euo", "pipefail", "-c", script], stderr=subprocess.PIPE, text=True, env=env, check=False)',
         '    stderr_text = proc.stderr or ""',
         "    if stderr_text:",
         "        sys.stderr.write(stderr_text)",
         "        sys.stderr.flush()",
-        '    stderr_tail = stderr_text[-4096:]',
+        "    tail = stderr_text[-4096:]",
         "    if proc.returncode != 0 and raise_classified:",
-        "        msg = f'Step {step_id} failed with exit code {proc.returncode}'",
+        '        msg = f"Step {step_id} failed with exit code {proc.returncode}"',
         "        try:",
         "            from runplz.errors import classify_failure",
-        "            raise classify_failure(msg, exit_code=proc.returncode, stderr=stderr_tail)",
+        "            raise classify_failure(msg, exit_code=proc.returncode, stderr=tail)",
         "        except ImportError:",
-        "            raise RuntimeError(f'{msg}: {stderr_tail[-400:]}')",
-        "    return {",
-        '        "step_id": step_id,',
-        '        "returncode": proc.returncode,',
-        '        "duration_sec": elapsed,',
-        '        "message": stderr_tail.strip().splitlines()[-1][:240] if (proc.returncode != 0 and stderr_tail.strip()) else "",',
-        "    }",
-        "",
-        "",
-        "def _gcs_cli() -> list[str] | None:",
-        '    if shutil.which("gcloud"):',
-        '        return ["gcloud", "storage"]',
-        '    if pathlib.Path("/snap/bin/gcloud").is_file():',
-        '        return ["/snap/bin/gcloud", "storage"]',
-        '    if shutil.which("gsutil"):',
-        '        return ["gsutil"]',
-        "    return None",
-        "",
-        "",
-        "def _check_gcs_step_complete(step_id: str, marker_uri: str, expected_sha: str, remote_uris: list[str]) -> bool:",
-        "    if not marker_uri or not remote_uris:",
-        "        return False",
-        "    cli = _gcs_cli()",
-        "    if cli is None:",
-        "        return False",
-        '    cat_res = subprocess.run([*cli, "cat", marker_uri], capture_output=True, text=True, check=False)',
-        "    if cat_res.returncode != 0 or not cat_res.stdout.strip():",
-        "        return False",
-        "    try:",
-        "        doc = json.loads(cat_res.stdout)",
-        "    except ValueError:",
-        "        return False",
-        '    if doc.get("schema") != "tsarun.gcs_step_success.v1" or doc.get("step_id") != step_id:',
-        "        return False",
-        '    if expected_sha and doc.get("command_sha256") != expected_sha:',
-        "        return False",
-        "    for uri in remote_uris:",
-        '        ls_res = subprocess.run([*cli, "ls", uri], capture_output=True, text=True, check=False)',
-        "        if ls_res.returncode != 0:",
-        "            return False",
-        "    return True",
-        "",
-        "",
-        "def _write_receipts(path_str: str, receipts: dict[str, dict[str, object]]) -> None:",
-        "    if not path_str:",
-        "        return",
-        "    p = pathlib.Path(path_str)",
-        "    p.parent.mkdir(parents=True, exist_ok=True)",
-        '    tmp = p.with_suffix(p.suffix + ".tmp")',
-        '    tmp.write_text(json.dumps(receipts, indent=2, sort_keys=True) + "\\n", encoding="utf-8")',
-        "    tmp.replace(p)",
+        '            raise RuntimeError(f"{msg}: {tail[-400:]}")',
+        '    return {"step_id": step_id, "returncode": proc.returncode, "duration_sec": round(time.monotonic() - t0, 3), "message": tail.strip().splitlines()[-1][:240] if (proc.returncode != 0 and tail.strip()) else ""}',
         "",
     ]
 
@@ -352,23 +497,15 @@ def render_runplz_app(
             fn_name = f"controller_step_{step.step_id}"
             lines.extend(
                 [
-                    f"# Controller-dispatched step ({step.pipeline_id} / engine={step.engine}):",
-                    "# Launches its own remote cloud/cluster jobs directly from the controller.",
                     f"def {fn_name}() -> dict[str, object]:",
-                    f"    script = {step.shell_command!r}",
-                    f'    res = _run_step_shell({step.step_id!r}, script, raise_classified=False)',
-                    '    res["scope"] = "controller"',
-                    "    return res",
+                    f"    return _run_step_shell({step.step_id!r}, {step.shell_command!r}, raise_classified=False)",
                     "",
                 ]
             )
             continue
 
         fn_name = f"step_{step.step_id}"
-        if step.container_image and "/" in step.container_image:
-            img = f'Image.from_registry("{step.container_image}")'
-        else:
-            img = f'Image.from_registry("{default_worker_image}")'
+        img_ref = step.container_image if (step.container_image and "/" in step.container_image) else default_worker_image
         max_mem = max(step.resources.memory_gb * 4, 64)
         max_disk = max(step.resources.disk_gb * 4, 500)
         retries_expr = (
@@ -376,7 +513,7 @@ def render_runplz_app(
             f"disk_multiplier=2.0, max_disk={max_disk}, timeout_multiplier=1.5)"
         )
         fn_args = [
-            f"image={img}",
+            f'image=Image.from_registry("{img_ref}")',
             f"min_cpu={step.resources.cpus}",
             f"min_memory={step.resources.memory_gb}",
             f"min_disk={step.resources.disk_gb}",
@@ -390,13 +527,9 @@ def render_runplz_app(
             fn_args.append(f"env={dict(step.env)!r}")
         lines.extend(
             [
-                f"# Worker-dispatched step ({step.pipeline_id} / engine={step.engine})",
                 f"@app.function({', '.join(fn_args)})",
                 f"def {fn_name}() -> dict[str, object]:",
-                f"    script = {step.shell_command!r}",
-                f'    res = _run_step_shell({step.step_id!r}, script, raise_classified=True)',
-                '    res["scope"] = "worker"',
-                "    return res",
+                f"    return _run_step_shell({step.step_id!r}, {step.shell_command!r}, raise_classified=True)",
                 "",
             ]
         )
@@ -407,12 +540,6 @@ def render_runplz_app(
     )
     lines.extend(
         [
-            f"RESUME = {bool(resume)!r}",
-            f"CONTINUE_ON_ERROR = {bool(continue_on_error)!r}",
-            f"ALLOW_PARTIAL_MERGE = {bool(allow_partial_merge)!r}",
-            f"MAX_PARALLEL = {eff_max_p}",
-            f"TSAMERGE_STEP_ID = {plan.tsamerge_step_id!r}",
-            f"RECEIPTS_PATH = {receipts_path!r}",
             f"STEP_ORDER = {[s.step_id for s in topo]!r}",
             f"STEP_META = {step_meta!r}",
             f"STEP_FUNCS = {{{fn_registry_entries}}}",
@@ -420,130 +547,23 @@ def render_runplz_app(
             "",
             "@app.local_entrypoint()",
             "def main() -> None:",
-            "    # Dependency-driven DAG dispatcher with GCS _SUCCESS.json resume and failure isolation",
-            "    if not STEP_ORDER:",
-            "        return",
-            "    receipts: dict[str, dict[str, object]] = {}",
-            "    succeeded: set[str] = set()",
-            "    failed: set[str] = set()",
-            "    pending: list[str] = list(STEP_ORDER)",
-            "    in_flight: dict[str, tuple[str, object, float]] = {}",
-            "    halted = False",
-            "    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_PARALLEL) as ctrl_pool:",
-            "        while pending or in_flight:",
-            "            made_progress = True",
-            "            while made_progress and not halted:",
-            "                made_progress = False",
-            "                for sid in list(pending):",
-            "                    meta = STEP_META[sid]",
-            '                    deps = list(meta["depends_on"])',
-            "                    failed_deps = [d for d in deps if d in failed]",
-            "                    if failed_deps:",
-            "                        if ALLOW_PARTIAL_MERGE and sid == TSAMERGE_STEP_ID:",
-            "                            unsettled = [d for d in deps if d in STEP_META and d not in succeeded and d not in failed]",
-            "                            if unsettled:",
-            "                                continue",
-            "                        else:",
-            "                            pending.remove(sid)",
-            "                            failed.add(sid)",
-            "                            receipts[sid] = {",
-            '                                "step_id": sid,',
-            '                                "scope": meta["scope"],',
-            '                                "status": "blocked",',
-            '                                "returncode": None,',
-            '                                "duration_sec": 0.0,',
-            '                                "message": f"Blocked by failed dependency: {failed_deps[0]}",',
-            "                            }",
-            "                            _write_receipts(RECEIPTS_PATH, receipts)",
-            "                            made_progress = True",
-            "                            continue",
-            "                    unmet = [d for d in deps if d in STEP_META and d not in succeeded and not (ALLOW_PARTIAL_MERGE and sid == TSAMERGE_STEP_ID and d in failed)]",
-            "                    if unmet:",
-            "                        continue",
-            "                    if len(in_flight) >= MAX_PARALLEL:",
-            "                        break",
-            "                    pending.remove(sid)",
-            "                    if RESUME and _check_gcs_step_complete(",
-            "                        sid,",
-            '                        str(meta["marker_uri"]),',
-            '                        str(meta["command_sha256"]),',
-            '                        list(meta["remote_outputs"]),',
-            "                    ):",
-            "                        succeeded.add(sid)",
-            "                        receipts[sid] = {",
-            '                            "step_id": sid,',
-            '                            "scope": meta["scope"],',
-            '                            "status": "cached",',
-            '                            "returncode": 0,',
-            '                            "duration_sec": 0.0,',
-            '                            "message": f"GCS _SUCCESS.json verified ({meta[\'marker_uri\']})",',
-            "                        }",
-            "                        _write_receipts(RECEIPTS_PATH, receipts)",
-            "                        made_progress = True",
-            "                        continue",
-            "                    fn = STEP_FUNCS[sid]",
-            '                    if meta["scope"] == "controller":',
-            '                        in_flight[sid] = ("controller", ctrl_pool.submit(fn), time.monotonic())',
-            "                    else:",
-            '                        in_flight[sid] = ("worker", fn.spawn(), time.monotonic())',
-            "                    made_progress = True",
-            "            if not in_flight:",
-            "                break",
-            "            done_sids: list[str] = []",
-            "            for sid, (kind, handle, _started) in list(in_flight.items()):",
-            '                if kind == "controller" and handle.done():',
-            "                    done_sids.append(sid)",
-            '                elif kind == "worker":',
-            '                    raw_fut = getattr(handle, "_future", None)',
-            "                    if raw_fut is None or raw_fut.done():",
-            "                        done_sids.append(sid)",
-            "            if not done_sids:",
-            "                time.sleep(0.5)",
-            "                continue",
-            "            for sid in done_sids:",
-            "                kind, handle, started = in_flight.pop(sid)",
-            "                elapsed = round(time.monotonic() - started, 3)",
-            "                try:",
-            '                    res = handle.result() if kind == "controller" else gather([handle])[0]',
-            "                    rc = int(res.get('returncode', 0)) if isinstance(res, dict) else 0",
-            '                    msg = str(res.get("message", "")) if isinstance(res, dict) else ""',
-            "                    dur = float(res.get('duration_sec', elapsed)) if isinstance(res, dict) else elapsed",
-            "                except Exception as exc:",
-            "                    rc = int(getattr(exc, 'exit_code', None) or 1)",
-            '                    msg = f"{type(exc).__name__}: {exc}"',
-            "                    dur = elapsed",
-            "                if rc == 0:",
-            "                    succeeded.add(sid)",
-            "                    receipts[sid] = {",
-            '                        "step_id": sid,',
-            '                        "scope": kind,',
-            '                        "status": "succeeded",',
-            '                        "returncode": 0,',
-            '                        "duration_sec": dur,',
-            '                        "message": msg,',
-            "                    }",
-            "                else:",
-            "                    failed.add(sid)",
-            "                    receipts[sid] = {",
-            '                        "step_id": sid,',
-            '                        "scope": kind,',
-            '                        "status": "failed",',
-            '                        "returncode": rc,',
-            '                        "duration_sec": dur,',
-            '                        "message": msg,',
-            "                    }",
-            "                    if not CONTINUE_ON_ERROR:",
-            "                        halted = True",
-            "                _write_receipts(RECEIPTS_PATH, receipts)",
-            "    if failed:",
-            '        raise RuntimeError(f"tsarun cloud DAG finished with {len(failed)} failed/blocked step(s): {sorted(failed)}")',
+            "    from tsarun.runners import run_cloud_dag",
+            "    run_cloud_dag(",
+            "        STEP_ORDER,",
+            "        STEP_META,",
+            "        STEP_FUNCS,",
+            "        gather_fn=gather,",
+            "        resume=RESUME,",
+            f"        continue_on_error={bool(continue_on_error)!r},",
+            f"        allow_partial_merge={bool(allow_partial_merge)!r},",
+            f"        max_parallel={eff_max_p},",
+            f"        tsamerge_step_id={plan.tsamerge_step_id!r},",
+            f"        receipts_path={receipts_path!r},",
+            "    )",
             "",
         ]
     )
     return "\n".join(lines)
-
-
-_render_runplz_app = render_runplz_app
 
 
 def write_script_bundle(
@@ -933,6 +953,49 @@ def _run_single_step(
     )
 
 
+def finalize_execution_summary(
+    *,
+    backend: str,
+    plan: ExecutionPlan,
+    schedule: ComputeSchedule,
+    bundle: ExecutionSummary,
+    monitor: RunMonitor,
+    target_dir: Path,
+    receipts: Sequence[StepReceipt],
+    elapsed_s: float,
+    preflight: PreflightReport | None = None,
+    partial_merge_note: str = "",
+) -> ExecutionSummary:
+    """Finish monitoring, write JSON/Markdown/HTML reports and ``execution_state.json``."""
+    monitor.finish_run()
+    ordered = tuple(receipts)
+    report: RunReport = build_run_report(
+        plan=plan,
+        schedule=schedule,
+        backend=backend,
+        step_receipts=[r.to_dict() for r in ordered],
+        elapsed_s=elapsed_s,
+        preflight=preflight,
+        partial_merge_note=partial_merge_note,
+    )
+    rep_json, rep_md, rep_html = write_run_report(report, target_dir)
+    summary = replace(
+        bundle,
+        backend=backend,
+        preflight_json=str(target_dir / "preflight.json") if preflight is not None else bundle.preflight_json,
+        dashboard_html=str(monitor.dashboard_path),
+        status_json=str(monitor.status_path),
+        report_md=str(rep_md),
+        report_json=str(rep_json),
+        report_html=str(rep_html),
+        receipts=ordered,
+    )
+    (target_dir / "execution_state.json").write_text(
+        json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
 def execute_local(
     plan: ExecutionPlan,
     *,
@@ -947,7 +1010,7 @@ def execute_local(
     quiet: bool = False,
     site: SiteConfig | None = None,
 ) -> ExecutionSummary:
-    """Execute planned DAG locally with wave concurrency, live monitoring, and full forensic QC report."""
+    """Execute planned DAG locally via :func:`run_dag_steps`, with live monitoring and QC report."""
     bundle = write_script_bundle(
         plan,
         out_dir=out_dir,
@@ -970,12 +1033,10 @@ def execute_local(
     pf: PreflightReport | None = None
     if case is not None:
         pf = run_preflight(plan, case, backend="local", site=site)
-        pf_path = target_dir / "preflight.json"
-        pf_path.write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
+        (target_dir / "preflight.json").write_text(json.dumps(pf.to_dict(), indent=2) + "\n", encoding="utf-8")
 
     if not quiet:
         print(format_short_schedule_banner(schedule), file=sys.stderr, flush=True)
-
     if schedule.budget.over_budget:
         raise RuntimeError(
             f"Planned estimated spend (${schedule.budget.estimated_usd:.2f}) exceeds budget cap "
@@ -988,187 +1049,88 @@ def execute_local(
 
     topo = plan.topological_steps()
     by_id = {s.step_id: s for s in topo}
-    receipts_by_id: dict[str, StepReceipt] = {}
-    succeeded_steps: set[str] = set()
-    executed_steps: set[str] = set()
-    failed_steps: set[str] = set()
-    pending: set[str] = set(by_id.keys())
-    in_flight: dict[concurrent.futures.Future[StepReceipt], PlannedStep] = {}
     partial_merge_note = ""
-    halted = False
+
+    def prepare_partial_merge(sid: str, failed_deps: list[str], succeeded_steps: set[str]) -> tuple[bool, str]:
+        nonlocal partial_merge_note
+        valid_runs = [
+            r
+            for r in plan.tsa_runs
+            if (r.precomputed and Path(r.file).exists())
+            or (r.step_id in succeeded_steps and Path(r.file).exists())
+        ]
+        if not valid_runs:
+            return False, f"Upstream dependencies failed ({', '.join(failed_deps)}); 0 valid runs for partial merge"
+        excluded_runs = [r.run_id for r in plan.tsa_runs if r not in valid_runs]
+        allowed_ids = {r.run_id for r in valid_runs}
+        Path(bundle.runs_json).write_text(
+            json.dumps(plan.to_tsamerge_manifest(relative_to=target_dir, allowed_run_ids=allowed_ids), indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+        Path(bundle.runs_tsv).write_text(
+            plan.to_tsamerge_tsv(relative_to=target_dir, allowed_run_ids=allowed_ids),
+            encoding="utf-8",
+        )
+        (target_dir / "partial_merge_audit.json").write_text(
+            json.dumps(
+                {
+                    "included_runs": sorted(allowed_ids),
+                    "excluded_failed_runs": excluded_runs,
+                    "failed_upstream_steps": failed_deps,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        partial_merge_note = (
+            f"Merged {len(valid_runs)}/{len(plan.tsa_runs)} materialized runs; "
+            f"excluded {len(excluded_runs)} failed run(s): {', '.join(excluded_runs)}"
+        )
+        return True, ""
+
+    def check_local_cache(sid: str, upstream_reran: bool) -> tuple[bool, str, str]:
+        if not resume or upstream_reran:
+            return False, "", ""
+        can_reuse, reason = _can_reuse_cached_step(by_id[sid], logs_dir)
+        return (True, "skipped_existing", reason) if can_reuse else (False, "", "")
+
+    def notify_monitor(rec: StepReceipt) -> None:
+        if rec.status == "skipped_existing":
+            monitor.update_step(rec.step_id, "cached", returncode=0, duration_s=0.0, message=rec.message)
+        elif rec.status == "blocked":
+            monitor.update_step(rec.step_id, "blocked", returncode=-1, message=rec.message)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_parallel)) as pool:
-        while pending or in_flight:
-            # 1. Propagate blocked status & schedule newly ready steps
-            made_progress = True
-            while made_progress and not halted:
-                made_progress = False
-                for sid in list(pending):
-                    step = by_id[sid]
-                    failed_deps = [d for d in step.depends_on if d in failed_steps]
-                    if failed_deps:
-                        # Optional partial merge: allow tsamerge to run on all materialized passing runs!
-                        if allow_partial_merge and sid == plan.tsamerge_step_id:
-                            # Wait until all non-failed deps are settled
-                            unsettled = [d for d in step.depends_on if d in by_id and d not in succeeded_steps and d not in failed_steps]
-                            if unsettled:
-                                continue
-                            valid_runs = [
-                                r
-                                for r in plan.tsa_runs
-                                if (r.precomputed and Path(r.file).exists())
-                                or (r.step_id in succeeded_steps and Path(r.file).exists())
-                            ]
-                            excluded_runs = [r.run_id for r in plan.tsa_runs if r not in valid_runs]
-                            if valid_runs:
-                                allowed_ids = {r.run_id for r in valid_runs}
-                                Path(bundle.runs_json).write_text(
-                                    json.dumps(
-                                        plan.to_tsamerge_manifest(relative_to=target_dir, allowed_run_ids=allowed_ids),
-                                        indent=2,
-                                    )
-                                    + "\n",
-                                    encoding="utf-8",
-                                )
-                                Path(bundle.runs_tsv).write_text(
-                                    plan.to_tsamerge_tsv(relative_to=target_dir, allowed_run_ids=allowed_ids),
-                                    encoding="utf-8",
-                                )
-                                audit_doc = {
-                                    "included_runs": sorted(allowed_ids),
-                                    "excluded_failed_runs": excluded_runs,
-                                    "failed_upstream_steps": failed_deps,
-                                }
-                                (target_dir / "partial_merge_audit.json").write_text(
-                                    json.dumps(audit_doc, indent=2) + "\n",
-                                    encoding="utf-8",
-                                )
-                                partial_merge_note = (
-                                    f"Merged {len(valid_runs)}/{len(plan.tsa_runs)} materialized runs; "
-                                    f"excluded {len(excluded_runs)} failed run(s): {', '.join(excluded_runs)}"
-                                )
-                                # Fall through to submit tsamerge!
-                            else:
-                                pending.remove(sid)
-                                failed_steps.add(sid)
-                                msg = f"Upstream dependencies failed ({', '.join(failed_deps)}); 0 valid runs for partial merge"
-                                monitor.update_step(sid, "blocked", returncode=-1, message=msg)
-                                receipts_by_id[sid] = StepReceipt(
-                                    step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
-                                )
-                                made_progress = True
-                                continue
-                        else:
-                            pending.remove(sid)
-                            failed_steps.add(sid)
-                            msg = f"Blocked by failed upstream step(s): {', '.join(failed_deps)}"
-                            monitor.update_step(sid, "blocked", returncode=-1, message=msg)
-                            receipts_by_id[sid] = StepReceipt(
-                                step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
-                            )
-                            made_progress = True
-                            continue
+        receipts_by_id, _, _ = run_dag_steps(
+            [s.step_id for s in topo],
+            {s.step_id: s.depends_on for s in topo},
+            submit_step=lambda sid: pool.submit(_run_single_step, by_id[sid], logs_dir=logs_dir, monitor=monitor),
+            is_done=lambda fut: bool(fut.done()),
+            collect_result=lambda _sid, fut, _elapsed: fut.result(),
+            check_cache=check_local_cache,
+            on_partial_merge=prepare_partial_merge,
+            on_receipt=notify_monitor,
+            command_for=lambda sid: by_id[sid].shell_command,
+            max_parallel=max_parallel,
+            continue_on_error=continue_on_error,
+            allow_partial_merge=allow_partial_merge,
+            tsamerge_step_id=plan.tsamerge_step_id,
+        )
 
-                    # Check if all non-failed deps are satisfied
-                    deps_ready = all(
-                        d in succeeded_steps or (allow_partial_merge and sid == plan.tsamerge_step_id and d in failed_steps)
-                        for d in step.depends_on
-                        if d in by_id
-                    )
-                    if not deps_ready:
-                        continue
-
-                    # Check provenance-safe resume cache before taking a worker slot
-                    # (never reuse cache if any upstream dependency freshly re-executed in this run)
-                    upstream_reran = any(d in executed_steps for d in step.depends_on)
-                    if resume and not upstream_reran:
-                        can_reuse, cache_reason = _can_reuse_cached_step(step, logs_dir)
-                        if can_reuse:
-                            pending.remove(sid)
-                            succeeded_steps.add(sid)
-                            monitor.update_step(sid, "cached", returncode=0, duration_s=0.0, message=cache_reason)
-                            receipts_by_id[sid] = StepReceipt(
-                                step_id=sid,
-                                status="skipped_existing",
-                                returncode=0,
-                                command=step.shell_command,
-                                message=cache_reason,
-                            )
-                            made_progress = True
-                            continue
-
-                    if len(in_flight) < max(1, max_parallel):
-                        pending.remove(sid)
-                        fut = pool.submit(_run_single_step, step, logs_dir=logs_dir, monitor=monitor)
-                        in_flight[fut] = step
-                        made_progress = True
-
-            if not in_flight:
-                if halted and pending:
-                    for sid in list(pending):
-                        pending.remove(sid)
-                        step = by_id[sid]
-                        msg = "Stopped after upstream failure (continue_on_error=False)"
-                        monitor.update_step(sid, "blocked", returncode=-1, message=msg)
-                        receipts_by_id[sid] = StepReceipt(
-                            step_id=sid, status="blocked", returncode=-1, command=step.shell_command, message=msg
-                        )
-                break
-
-            done_futs, _ = concurrent.futures.wait(
-                in_flight.keys(),
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            for fut in done_futs:
-                step = in_flight.pop(fut)
-                rec = fut.result()
-                receipts_by_id[step.step_id] = rec
-                if rec.status in {"succeeded", "skipped_existing"}:
-                    succeeded_steps.add(step.step_id)
-                    if rec.status == "succeeded":
-                        executed_steps.add(step.step_id)
-                else:
-                    failed_steps.add(step.step_id)
-                    if not continue_on_error:
-                        halted = True
-
-    total_elapsed = time.monotonic() - t_run_start
-    monitor.finish_run()
-
-    ordered_receipts = tuple(receipts_by_id[s.step_id] for s in topo if s.step_id in receipts_by_id)
-    report: RunReport = build_run_report(
+    return finalize_execution_summary(
+        backend="local",
         plan=plan,
         schedule=schedule,
-        backend="local",
-        step_receipts=[r.to_dict() for r in ordered_receipts],
-        elapsed_s=total_elapsed,
+        bundle=bundle,
+        monitor=monitor,
+        target_dir=target_dir,
+        receipts=[receipts_by_id[s.step_id] for s in topo if s.step_id in receipts_by_id],
+        elapsed_s=time.monotonic() - t_run_start,
         preflight=pf,
         partial_merge_note=partial_merge_note,
     )
-    rep_json, rep_md, rep_html = write_run_report(report, target_dir)
-
-    summary = ExecutionSummary(
-        backend="local",
-        out_dir=bundle.out_dir,
-        plan_json=bundle.plan_json,
-        runs_json=bundle.runs_json,
-        runs_tsv=bundle.runs_tsv,
-        dag_md=bundle.dag_md,
-        master_script=bundle.master_script,
-        runplz_script=bundle.runplz_script,
-        compute_plan_json=bundle.compute_plan_json,
-        compute_plan_md=bundle.compute_plan_md,
-        preflight_json=str(target_dir / "preflight.json") if pf is not None else bundle.preflight_json,
-        dashboard_html=str(monitor.dashboard_path),
-        status_json=str(monitor.status_path),
-        report_md=str(rep_md),
-        report_json=str(rep_json),
-        report_html=str(rep_html),
-        site_json=bundle.site_json,
-        receipts=ordered_receipts,
-    )
-    (target_dir / "execution_state.json").write_text(json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8")
-    return summary
 
 
 def execute_runplz(
@@ -1234,23 +1196,7 @@ def execute_runplz(
             command=shlex.join(cmd),
             message=f"Generated {bundle.runplz_script}; pass --submit to launch on runplz ({eff_target})",
         )
-        return ExecutionSummary(
-            backend=f"runplz:{eff_target}",
-            out_dir=bundle.out_dir,
-            plan_json=bundle.plan_json,
-            runs_json=bundle.runs_json,
-            runs_tsv=bundle.runs_tsv,
-            dag_md=bundle.dag_md,
-            master_script=bundle.master_script,
-            runplz_script=bundle.runplz_script,
-            compute_plan_json=bundle.compute_plan_json,
-            compute_plan_md=bundle.compute_plan_md,
-            preflight_json=bundle.preflight_json,
-            dashboard_html=bundle.dashboard_html,
-            status_json=bundle.status_json,
-            site_json=bundle.site_json,
-            receipts=(receipt,),
-        )
+        return replace(bundle, backend=f"runplz:{eff_target}", receipts=(receipt,))
 
     schedule = build_compute_schedule(
         plan,
@@ -1314,37 +1260,14 @@ def execute_runplz(
             )
         )
 
-    monitor.finish_run()
-    report: RunReport = build_run_report(
+    return finalize_execution_summary(
+        backend=f"runplz:{eff_target}",
         plan=plan,
         schedule=schedule,
-        backend=f"runplz:{eff_target}",
-        step_receipts=[r.to_dict() for r in step_receipts],
+        bundle=bundle,
+        monitor=monitor,
+        target_dir=target_dir,
+        receipts=step_receipts,
         elapsed_s=elapsed,
         preflight=pf,
     )
-    rep_json, rep_md, rep_html = write_run_report(report, target_dir)
-    summary = ExecutionSummary(
-        backend=f"runplz:{eff_target}",
-        out_dir=bundle.out_dir,
-        plan_json=bundle.plan_json,
-        runs_json=bundle.runs_json,
-        runs_tsv=bundle.runs_tsv,
-        dag_md=bundle.dag_md,
-        master_script=bundle.master_script,
-        runplz_script=bundle.runplz_script,
-        compute_plan_json=bundle.compute_plan_json,
-        compute_plan_md=bundle.compute_plan_md,
-        preflight_json=bundle.preflight_json,
-        dashboard_html=str(monitor.dashboard_path),
-        status_json=str(monitor.status_path),
-        report_md=str(rep_md),
-        report_json=str(rep_json),
-        report_html=str(rep_html),
-        site_json=bundle.site_json,
-        receipts=tuple(step_receipts),
-    )
-    (target_dir / "execution_state.json").write_text(
-        json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
-    )
-    return summary

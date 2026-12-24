@@ -1,0 +1,50 @@
+# Verified LCCC/PIRL private-VPC GCP site profile for lccc-rubinsteyn-vincent-labs.
+# Every bucket, reference URI, VPC self-link, and service account below was verified live on GCS.
+#
+# Usage:
+#   tsarun preflight --case examples/hcc1395/case_hcc1395_gcp_lccc.yaml \
+#                    --experiment examples/hcc1395/experiment_hcc1395_cloud.yaml \
+#                    --site examples/sites/gcp_lccc.yaml --backend runplz
+name: gcp-lccc
+provider: gcp
+project: lccc-rubinsteyn-vincent-labs
+region: us-east1
+zone: us-east1-b
+fallback_zones:
+  - us-east1-c
+  - us-east1-d
+service_account: nextflow-service-account@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com
+network: projects/lccc-rubinsteyn-vincent-labs/global/networks/lccc-rubinsteyn-vincent-labs
+subnet: projects/lccc-rubinsteyn-vincent-labs/regions/us-east1/subnetworks/lccc-rubinsteyn-vincent-labs
+no_address: true
+iap_tunnel: true
+scopes: storage-rw
+work_bucket: gs://igi-sbx-984037-workflows/tsarun
+results_bucket: gs://igi-sbx-984037-results/tsarun
+spot: true
+spot_fallback_to_on_demand: true
+machine_type: n2-standard-16
+gpu_type: L4
+use_docker: false
+boot_disk_gb: 200
+nextflow_resume: true
+cromwell_call_caching: true
+budget_usd: 100.0
+max_parallel: 6
+runner_image: ghcr.io/pirl-unc/tsarun-runner:latest
+container_profile: docker
+
+executors:
+  nextflow: google-batch
+  wdl: miniwdl
+  snakemake: local
+  cwl: cwltool
+
+references:
+  grch38_fasta: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa
+  grch38_gtf: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.annotation.gtf
+  vep_cache: gs://igi-sbx-984037-refs/immunonx/human_GRCh38_ens105/vep_cache.zip
+  lens_refs: gs://raft-refs/references
+  star_index: gs://igi-sbx-984037-refs/immunonx/human_GRCh38_ens105/aligner_indices/star-fusion_1.10.1_index.zip
+  ensembl_cache: gs://raft-refs/references/pyensembl
+  proteome_fasta: gs://raft-refs/references/gencode.v37.pc_translations.fa

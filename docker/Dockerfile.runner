@@ -1,0 +1,29 @@
+# Minimal Tier-A runner image for tsarun GCE / Slurm workers.
+# Build & push:
+#   docker build -f docker/Dockerfile.runner -t ghcr.io/pirl-unc/tsarun-runner:latest .
+#   docker push ghcr.io/pirl-unc/tsarun-runner:latest
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYENSEMBL_CACHE_DIR=/refs/pyensembl
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash bcftools ca-certificates curl git samtools tabix \
+    && rm -rf /var/lib/apt/lists/*
+
+# Google Cloud CLI for GCS artifact staging and atomic _SUCCESS.json markers
+RUN curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz \
+        | tar -xz -C /opt \
+    && /opt/google-cloud-sdk/install.sh --quiet --usage-reporting=false --path-update=false \
+    && ln -s /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud \
+    && ln -s /opt/google-cloud-sdk/bin/gsutil /usr/local/bin/gsutil
+
+RUN pip install --upgrade pip \
+    && pip install \
+        "tsarun>=0.6.0" \
+        "tsamerge>=0.6.14" \
+        "runplz>=5.25.0" \
+        topiary isovar varcode oncoref vaxrank mhcflurry cwltool miniwdl
+
+WORKDIR /work
