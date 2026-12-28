@@ -23,6 +23,7 @@ from .prioritize import (
 )
 from .rna import (
     RNA_FILTER_PRESETS,
+    TRANSLATION_UNITS,
     VALID_ONCOREF_QUANTILES,
     load_tsv_records,
     run_rna_harmonization,
@@ -423,6 +424,10 @@ def _cmd_rna_harmonize(args: argparse.Namespace) -> int:
         cancer_type=args.cancer_type or "",
         gene_tpm_tsv=args.gene_tpm or None,
         oncoref_tsv=args.oncoref_tsv or None,
+        peptide_transcripts_tsv=args.peptide_transcripts,
+        transcript_tpm_tsv=args.transcript_tpm,
+        transcript_translation_tsv=args.transcript_translation,
+        translation_units=args.translation_units,
         flagstat_path=args.flagstat or None,
         proteins_tsv=args.proteins or None,
         flank_length=args.flank_length,
@@ -440,7 +445,7 @@ def _cmd_rna_harmonize(args: argparse.Namespace) -> int:
         print(
             f"Loci calibrated:  {cal.n_calibrated_loci} | "
             f"median_reads_per_tpm={cal.to_dict()['median_reads_per_tpm']} | "
-            f"alt_reads>1 equiv alt_TPM={cal.to_dict()['alt_reads_gt1_equiv_alt_tpm']}"
+            f"alt_reads>1 equiv alt_tpm={cal.to_dict()['alt_reads_gt1_equiv_alt_tpm']}"
         )
     return 0
 
@@ -650,14 +655,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rna = sub.add_parser(
         "rna-harmonize",
-        help="Calibrate empirical RNA reads/TPM, annotate alt_TPM & OncoRef quantiles, and extend flanks",
+        help="Calibrate empirical RNA reads/TPM, annotate alt_tpm & OncoRef quantiles, and extend flanks",
     )
     p_rna.add_argument("--candidates", required=True, help="Unfiltered candidate peptides TSV(.gz)")
     p_rna.add_argument("-o", "--output-dir", required=True, help="Output directory")
     p_rna.add_argument("--sample-id", default="", help="Sample identifier prefix")
     p_rna.add_argument("--cancer-type", default="", help="Cancer type code for OncoRef reference quantiles")
     p_rna.add_argument("--gene-tpm", default="", help="Optional bulk gene TPM TSV")
-    p_rna.add_argument("--oncoref-tsv", default="", help="Optional local OncoRef quantile TSV")
+    p_rna.add_argument("--oncoref-tsv", default="", help="Local gene_symbol and oncoref_p50/p60/p80/p90 TSV")
+    p_rna.add_argument("--peptide-transcripts", help="Peptide/transcript_id TSV (defaults to candidates)")
+    p_rna.add_argument("--transcript-tpm", help="Transcript TPM TSV with optional alt_tpm for allele-specific rates")
+    p_rna.add_argument("--transcript-translation", help="Transcript translation TSV for Topiary 6.49+")
+    p_rna.add_argument("--translation-units", choices=TRANSLATION_UNITS, help="Scale of transcript translation estimates")
     p_rna.add_argument("--flagstat", default="", help="Optional samtools flagstat QC output")
     p_rna.add_argument("--proteins", default="", help="Optional clean_proteins.tsv for 15-aa flank extension")
     p_rna.add_argument("--flank-length", type=int, default=15, help="Target N/C flank length (default: 15)")

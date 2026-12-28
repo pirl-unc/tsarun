@@ -1,6 +1,6 @@
 """Library-size-harmonized patient RNA and reference OncoRef expression annotation.
 
-Empirically calibrates locus-level sequencing depth (``median(locus_depth / gene_TPM)``)
+Empirically calibrates locus-level sequencing depth (``median(locus_depth / tpm)``)
 using PCR-deduplication-aware statistics so allele-specific expression thresholds remain
 invariant across RNA-seq protocols with widely different PCR duplicate rates.
 """
@@ -25,12 +25,20 @@ LOGGER = logging.getLogger(__name__)
 RNA_FILTER_PRESETS: tuple[str, ...] = (
     "none",
     "patient_alt_tpm_025",
-    "patient_any_alt_gt1",
+    "patient_n_alt_reads_gt1",
     "patient_gene_tpm_5",
     "oncoref_p80_2",
 )
 
 VALID_ONCOREF_QUANTILES: tuple[str, ...] = ("p50", "p60", "p80", "p90")
+
+TRANSLATION_UNITS = (
+    "ln_compositional_regression_residual",
+    "relative_translation_weight",
+    "ln_translation_efficiency",
+    "log2_translation_efficiency",
+    "linear_translation_rate",
+)
 
 _FLAGSTAT_LINE_RE = re.compile(r"^\s*(\d+)\s*\+\s*(\d+)\s+(.+?)\s*$")
 
@@ -187,17 +195,17 @@ def calibrate_rna_library(
     *,
     sample_id: str = "",
     flagstat: FlagstatSummary | None = None,
-    depth_column: str = "ilmn_tot_reads",
-    tpm_column: str = "gene_tpm",
+    depth_column: str = "n_tot_reads",
+    tpm_column: str = "tpm",
     locus_column: str = "mutation_id",
     min_tpm: float = 1.0,
     min_depth: float = 1.0,
 ) -> RnaLibraryCalibration:
-    """Compute empirical ``median(locus_depth / gene_TPM)`` calibration across expressed loci.
+    """Compute empirical ``median(locus_depth / tpm)`` calibration across expressed loci.
 
     Because PCR duplicate reads are collapsed by deduplicated depth/expression quantification
     or scale out in the per-locus ratio, ``median_reads_per_tpm`` provides a protocol-invariant
-    mapping from allele-supporting read counts (e.g. ``alt_reads >= 2``) to ``alt_TPM``.
+    mapping from allele-supporting read counts (e.g. ``alt_reads >= 2``) to ``alt_tpm``.
 
     Parameters
     ----------
@@ -379,78 +387,92 @@ def load_oncoref_quantiles(
     genes : Iterable[str] or None, optional
         Optional gene symbol filter.
     table_path : str or Path or None, optional
-        Optional local TSV/CSV table with ``gene`` and ``p50``/``p60``/``p80``/``p90`` columns.
+        Local TSV/CSV with gene symbols and linear TPM quantiles. Both
+        ``gene_symbol`` with ``oncoref_p80`` and ``gene`` with ``p80`` are accepted.
 
     Returns
     -------
     dict[str, dict[str, float]]
-        Upper-cased gene symbol -> quantile dictionary.
+        Upper-cased gene symbol to finite TPM quantiles. Missing data are omitted.
+
+    Raises
+    ------
+    ValueError
+        If a populated table lacks recognizable columns or the cohort scale is incompatible.
     """
-    gene_filter = {g.strip().upper() for g in genes if str(g).strip()} if genes is not None else None
-    result: dict[str, dict[str, float]] = {}
+    gene_filter = {g.strip().upper() for g in genes if g.strip()} if genes is not None else None
+    if gene_filter is not None and not gene_filter:
+        return {}
 
+    frame = None
     if table_path is not None:
-        for row in load_tsv_records(table_path):
-            gene = str(row.get("gene") or row.get("gene_symbol") or row.get("symbol") or "").strip().upper()
-            if not gene or (gene_filter is not None and gene not in gene_filter):
-                continue
-            qmap: dict[str, float] = {}
-            for q in VALID_ONCOREF_QUANTILES:
-                v = _safe_float(row.get(q) if q in row else row.get(f"oncoref_{q}"))
-                if _is_finite_number(v):
-                    qmap[q] = v
-            if qmap:
-                result[gene] = qmap
-        return result
+        records = load_tsv_records(table_path)
+        if not records:
+            return {}
+        columns = records[0].keys()
+    else:
+        cohort = cancer_type.strip()
+        if not cohort:
+            return {}
+        try:
+            oncoref = importlib.import_module("oncoref")
+        except ModuleNotFoundError as exc:
+            if exc.name != "oncoref":
+                raise
+            LOGGER.warning("OncoRef is unavailable for %s. Install oncoref or supply --oncoref-tsv.", cohort)
+            return {}
 
-    if not cancer_type.strip():
-        return result
+        try:
+            if hasattr(oncoref, "cohort_expression_proxy"):
+                frame = oncoref.cohort_expression_proxy(cohort)
+            elif hasattr(oncoref, "cohort_gene_percentiles"):
+                # The public percentile reader in OncoRef 1.67 lacks the proxy's scale check.
+                source = oncoref.cancer_reference_expression_source_metadata(cohort)
+                if not source["linear_tpm_comparable"]:
+                    raise ValueError(f"{cohort} lacks a comparable linear TPM source")
+                frame = oncoref.cohort_gene_percentiles(cohort, as_tpm=True, on_missing="empty")
+            else:
+                raise RuntimeError("OncoRef lacks a cohort percentile reader. Upgrade oncoref or supply --oncoref-tsv.")
+        except (FileNotFoundError, ValueError) as exc:
+            # The proxy raises ValueError for an uncached matrix as well as for invalid scales.
+            if isinstance(exc, ValueError) and "per-sample matrix isn't cached" not in str(exc):
+                raise
+            LOGGER.warning("No cached OncoRef data for %s: %s", cohort, exc)
+            return {}
+        if frame is None or frame.empty:
+            LOGGER.warning("No OncoRef percentiles available for %s", cohort)
+            return {}
+        columns = frame.columns
 
-    try:
-        oncoref = importlib.import_module("oncoref")
-    except ImportError:
-        LOGGER.info("oncoref is not installed; skipping reference RNA quantile lookup for %s", cancer_type)
-        return result
-
-    try:
-        df = oncoref.cancer_reference_expression(
-            cancer_types=cancer_type,
-            genes=sorted(gene_filter) if gene_filter is not None else None,
-        )
-    except Exception as exc:
-        LOGGER.warning("oncoref.cancer_reference_expression(%r) failed: %s", cancer_type, exc)
-        return result
-
-    if df is None or len(df) == 0:
-        return result
-
-    gene_col = next((c for c in ("gene_symbol", "symbol", "gene", "gene_name") if c in df.columns), None)
-    if gene_col is None:
-        return result
-
-    col_map = {
-        "p50": ("p50", "q50", "median", "tpm_p50", "tpm_median"),
-        "p60": ("p60", "q60", "tpm_p60"),
-        "p80": ("p80", "q80", "tpm_p80"),
-        "p90": ("p90", "q90", "tpm_p90"),
+    gene_col = next((c for c in ("gene_symbol", "gene", "symbol", "Symbol", "gene_name") if c in columns), None)
+    quantiles = {
+        q: col
+        for q in VALID_ONCOREF_QUANTILES
+        for col in (q, f"oncoref_{q}")
+        if col in columns
     }
-    resolved_cols: dict[str, str] = {}
-    for q, aliases in col_map.items():
-        found = next((c for c in aliases if c in df.columns), None)
-        if found is not None:
-            resolved_cols[q] = found
+    if gene_col is None or not quantiles:
+        raise ValueError(
+            "Incompatible OncoRef schema. Expected a gene symbol and at least one "
+            f"p50/p60/p80/p90 column (optionally prefixed oncoref_), got {list(columns)}"
+        )
+    if frame is not None:
+        if gene_filter is not None:
+            frame = frame.loc[frame[gene_col].str.strip().str.upper().isin(gene_filter)]
+        records = frame[[gene_col, *quantiles.values()]].to_dict(orient="records")
 
-    for rec in df.to_dict(orient="records"):
-        gene = str(rec.get(gene_col) or "").strip().upper()
-        if not gene:
+    result: dict[str, dict[str, float]] = {}
+    for row in records:
+        symbol = row.get(gene_col)
+        if not isinstance(symbol, str) or not symbol.strip():
             continue
-        qmap = {}
-        for q, src_col in resolved_cols.items():
-            val = _safe_float(rec.get(src_col))
-            if _is_finite_number(val):
-                qmap[q] = val
-        if qmap:
-            result[gene] = qmap
+        gene = symbol.strip().upper()
+        if gene_filter is not None and gene not in gene_filter:
+            continue
+        values = {q: _safe_float(row.get(column)) for q, column in quantiles.items()}
+        finite = {q: value for q, value in values.items() if math.isfinite(value)}
+        if finite:
+            result[gene] = finite
     return result
 
 
@@ -467,10 +489,10 @@ def harmonize_rna_expression(
     *,
     sample_id: str = "",
     gene_tpm_by_gene: Mapping[str, float] | None = None,
-    ilmn_support: Mapping[str, tuple[float, float]] | None = None,
-    lr_support: Mapping[str, float] | None = None,
+    ilmn_support: Mapping[str, tuple[int, int]] | None = None,
+    lr_support: Mapping[str, int] | None = None,
     exacto_cpm: Mapping[str, float] | None = None,
-    fusion_support: Mapping[str, float] | None = None,
+    fusion_support: Mapping[str, int] | None = None,
     oncoref_quantiles: Mapping[str, Mapping[str, float]] | None = None,
     flagstat: FlagstatSummary | None = None,
     proteins_by_id: Mapping[str, str] | None = None,
@@ -478,9 +500,9 @@ def harmonize_rna_expression(
 ) -> tuple[list[dict[str, Any]], RnaLibraryCalibration]:
     """Annotate candidate peptides with library-harmonized patient RNA and OncoRef expression.
 
-    Combines short-read (``ilmn_alt_reads``, ``ilmn_tot_reads``) with long-read / Exacto /
-    fusion read support (``lr_alt_reads``, ``any_alt_reads``), computes ``rna_vaf`` and
-    unified ``alt_tpm = gene_tpm * rna_vaf`` (with Exacto CPM / long-read fusion rescue when
+    Combines short-read (``n_ilmn_alt_reads``, ``n_tot_reads``) with long-read / Exacto /
+    fusion read support (``n_lr_alt_reads``, ``n_alt_reads``), computes ``rna_vaf`` and
+    unified ``alt_tpm = tpm * rna_vaf`` (with Exacto CPM / long-read fusion rescue when
     short-read coverage is absent), attaches ``oncoref_p50``..``p90``, and calibrates
     ``median_reads_per_tpm`` across expressed loci.
 
@@ -492,13 +514,13 @@ def harmonize_rna_expression(
         Patient/sample identifier.
     gene_tpm_by_gene : Mapping[str, float] or None, optional
         Optional external bulk gene TPM map keyed by gene symbol.
-    ilmn_support : Mapping[str, tuple[float, float]] or None, optional
-        Optional map of locus/peptide/gene key -> ``(ilmn_alt_reads, ilmn_tot_reads)``.
-    lr_support : Mapping[str, float] or None, optional
+    ilmn_support : Mapping[str, tuple[int, int]] or None, optional
+        Optional map of locus/peptide/gene key -> ``(n_ilmn_alt_reads, n_tot_reads)``.
+    lr_support : Mapping[str, int] or None, optional
         Optional map of locus/peptide/gene key -> long-read (PacBio/ONT) alt supporting reads.
     exacto_cpm : Mapping[str, float] or None, optional
         Optional map of locus/peptide/gene key -> Exacto RNA CPM / TPM abundance.
-    fusion_support : Mapping[str, float] or None, optional
+    fusion_support : Mapping[str, int] or None, optional
         Optional map of locus/peptide/gene key -> fusion junction supporting read count.
     oncoref_quantiles : Mapping[str, Mapping[str, float]] or None, optional
         Optional OncoRef cohort quantiles keyed by upper-cased gene symbol.
@@ -536,7 +558,13 @@ def harmonize_rna_expression(
         pep = _lookup_key(rec, "peptide").upper()
         lookup_keys = [k for k in (mut_id, pep, gene) if k]
 
-        gene_tpm = _safe_float(rec.get("gene_tpm"))
+        obsolete = {"any_alt_reads", "ilmn_alt_reads", "ilmn_tot_reads", "lr_alt_reads"}.intersection(rec)
+        if obsolete:
+            raise ValueError(f"Rename 0.6 RNA columns {sorted(obsolete)} to the 0.7 read counts before harmonizing")
+        gene_tpm = _safe_float(rec.get("tpm"))
+        if not math.isfinite(gene_tpm):
+            gene_tpm = _safe_float(rec.get("gene_tpm"))
+        rec.pop("gene_tpm", None)
         if not _is_finite_number(gene_tpm) and gene in tpm_map:
             gene_tpm = tpm_map[gene]
         if not _is_finite_number(gene_tpm) and "--" in gene:
@@ -544,36 +572,37 @@ def harmonize_rna_expression(
             if partner_tpms:
                 gene_tpm = max(partner_tpms)
 
-        ilmn_alt = _safe_float(rec.get("ilmn_alt_reads"))
-        ilmn_tot = _safe_float(rec.get("ilmn_tot_reads"))
-        for lk in lookup_keys:
-            if lk in ilmn_map:
-                a, t = ilmn_map[lk]
-                if not _is_finite_number(ilmn_alt):
-                    ilmn_alt = float(a)
-                if not _is_finite_number(ilmn_tot):
-                    ilmn_tot = float(t)
-                break
-        if not _is_finite_number(ilmn_alt):
-            ilmn_alt = 0.0
-        if not _is_finite_number(ilmn_tot):
-            ilmn_tot = 0.0
+        ilmn_pair = next((ilmn_map[k] for k in lookup_keys if k in ilmn_map), (None, None))
+        long_count = next((lr_map[k] for k in lookup_keys if k in lr_map), None)
+        fusion_count = next((fusion_map[k] for k in lookup_keys if k in fusion_map), None)
+        for column, supplied in (
+            ("n_ilmn_alt_reads", ilmn_pair[0]),
+            ("n_tot_reads", ilmn_pair[1]),
+            ("n_lr_alt_reads", long_count),
+            ("fusion_reads", fusion_count),
+            ("n_alt_reads", None),
+        ):
+            raw = rec.get(column)
+            if raw is None or str(raw).strip().lower() in {"", ".", "na", "nan", "none"}:
+                raw = supplied
+            if raw is None:
+                rec[column] = None
+                continue
+            value = _safe_float(raw)
+            if isinstance(raw, bool) or not math.isfinite(value) or value < 0 or value != int(value):
+                raise ValueError(f"{column} must be a non-negative integer, got {raw!r}")
+            rec[column] = int(value)
 
-        lr_alt = _safe_float(rec.get("lr_alt_reads"))
-        for lk in lookup_keys:
-            if lk in lr_map and not _is_finite_number(lr_alt):
-                lr_alt = float(lr_map[lk])
-                break
-        if not _is_finite_number(lr_alt):
-            lr_alt = 0.0
-
-        fus_reads = _safe_float(rec.get("fusion_reads"))
-        for lk in lookup_keys:
-            if lk in fusion_map and not _is_finite_number(fus_reads):
-                fus_reads = float(fusion_map[lk])
-                break
-        if not _is_finite_number(fus_reads):
-            fus_reads = 0.0
+        counts = [rec[k] for k in ("n_ilmn_alt_reads", "n_lr_alt_reads", "fusion_reads") if rec[k] is not None]
+        if counts:
+            total = sum(counts)
+            if rec["n_alt_reads"] is not None and rec["n_alt_reads"] != total:
+                raise ValueError("n_alt_reads does not match the supplied modality counts")
+            rec["n_alt_reads"] = total
+        if rec["n_tot_reads"] and rec["n_ilmn_alt_reads"] is not None:
+            rec["rna_vaf"] = rec["n_ilmn_alt_reads"] / rec["n_tot_reads"]
+        else:
+            rec["rna_vaf"] = _safe_float(rec.get("rna_vaf"))
 
         ex_cpm = _safe_float(rec.get("exacto_cpm"))
         for lk in lookup_keys:
@@ -581,16 +610,7 @@ def harmonize_rna_expression(
                 ex_cpm = float(exacto_map[lk])
                 break
 
-        any_alt = ilmn_alt + lr_alt + fus_reads
-        rna_vaf = (ilmn_alt / ilmn_tot) if ilmn_tot > 0 else math.nan
-
-        rec["gene_tpm"] = gene_tpm
-        rec["ilmn_alt_reads"] = ilmn_alt
-        rec["ilmn_tot_reads"] = ilmn_tot
-        rec["lr_alt_reads"] = lr_alt
-        rec["fusion_reads"] = fus_reads
-        rec["any_alt_reads"] = any_alt
-        rec["rna_vaf"] = rna_vaf
+        rec["tpm"] = gene_tpm
         rec["exacto_cpm"] = ex_cpm
 
         # Attach OncoRef quantiles (with max across fusion partners if gene is A--B)
@@ -621,10 +641,10 @@ def harmonize_rna_expression(
             rec["alt_tpm"] = existing_alt_tpm
             continue
 
-        gene_tpm = _safe_float(rec.get("gene_tpm"))
-        ilmn_alt = _safe_float(rec.get("ilmn_alt_reads"), 0.0)
-        ilmn_tot = _safe_float(rec.get("ilmn_tot_reads"), 0.0)
-        lr_alt = _safe_float(rec.get("lr_alt_reads"), 0.0)
+        gene_tpm = _safe_float(rec.get("tpm"))
+        ilmn_alt = _safe_float(rec.get("n_ilmn_alt_reads"), 0.0)
+        ilmn_tot = _safe_float(rec.get("n_tot_reads"), 0.0)
+        lr_alt = _safe_float(rec.get("n_lr_alt_reads"), 0.0)
         fus_reads = _safe_float(rec.get("fusion_reads"), 0.0)
         ex_cpm = _safe_float(rec.get("exacto_cpm"))
         rna_vaf = _safe_float(rec.get("rna_vaf"))
@@ -670,12 +690,12 @@ def evaluate_rna_gate(
     row : Mapping[str, Any]
         Candidate peptide dictionary annotated by :func:`harmonize_rna_expression`.
     preset : str, optional
-        One of ``none``, ``patient_alt_tpm_025``, ``patient_any_alt_gt1``,
+        One of ``none``, ``patient_alt_tpm_025``, ``patient_n_alt_reads_gt1``,
         ``patient_gene_tpm_5``, or ``oncoref_p80_2``.
     min_alt_tpm : float, optional
         Minimum ``alt_tpm`` threshold for ``patient_alt_tpm_025`` (default ``0.25``).
     min_gene_tpm : float, optional
-        Minimum bulk ``gene_tpm`` threshold for ``patient_gene_tpm_5`` (default ``5.0``).
+        Minimum bulk ``tpm`` threshold for ``patient_gene_tpm_5`` (default ``5.0``).
     oncoref_quantile : str, optional
         OncoRef quantile column (``p50``, ``p60``, ``p80``, ``p90``; default ``p80``).
     oncoref_min_tpm : float, optional
@@ -694,11 +714,11 @@ def evaluate_rna_gate(
     if p == "patient_alt_tpm_025":
         val = _safe_float(row.get("alt_tpm"))
         return _is_finite_number(val) and val >= min_alt_tpm
-    if p == "patient_any_alt_gt1":
-        val = _safe_float(row.get("any_alt_reads"))
+    if p == "patient_n_alt_reads_gt1":
+        val = _safe_float(row.get("n_alt_reads"))
         return _is_finite_number(val) and val > 1.0
     if p == "patient_gene_tpm_5":
-        val = _safe_float(row.get("gene_tpm"))
+        val = _safe_float(row.get("tpm"))
         return _is_finite_number(val) and val >= min_gene_tpm
     if p == "oncoref_p80_2":
         q = oncoref_quantile.strip().lower()
@@ -711,6 +731,77 @@ def evaluate_rna_gate(
     return False
 
 
+def annotate_protein_synthesis(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    peptide_transcripts: Any,
+    transcript_translation: Any,
+    translation_units: str,
+    transcript_tpm: Any = None,
+) -> list[dict[str, Any]]:
+    """Join Topiary's transcript-based estimates to candidates by peptide.
+
+    Parameters
+    ----------
+    candidates : sequence of mappings
+        Candidate rows. Measured ``protein_abundance`` is preserved.
+    peptide_transcripts : mapping or pandas.DataFrame
+        Peptide to transcript IDs, or a peptide/transcript_id table.
+    transcript_translation : mapping or pandas.DataFrame
+        Transcript estimates in the specified units.
+    translation_units : str
+        Explicit Topiary scale from ``TRANSLATION_UNITS``.
+    transcript_tpm : mapping or pandas.DataFrame, optional
+        Linear transcript TPM. A table can also supply transcript-level
+        ``alt_tpm``. Without RNA, peptide TPM and synthesis remain missing.
+
+    Returns
+    -------
+    list of dict
+        Candidate rows in input order with peptide TPM, translation estimates,
+        their units and either a calibrated or relative synthesis rate.
+    """
+    if translation_units not in TRANSLATION_UNITS:
+        raise ValueError(f"Unsupported translation_units {translation_units!r}. Expected {TRANSLATION_UNITS}")
+    if transcript_translation is None:
+        raise ValueError("transcript_translation is required for protein synthesis annotation")
+    topiary = importlib.import_module("topiary")
+    if not hasattr(topiary, "predict_protein_synthesis_rate"):
+        raise RuntimeError("Transcript translation requires topiary>=6.49.0")
+
+    columns = getattr(transcript_tpm, "columns", ())
+    estimates = topiary.predict_protein_synthesis_rate(
+        peptide_transcripts,
+        transcript_tpm=transcript_tpm,
+        transcript_translation=transcript_translation,
+        translation_units=translation_units,
+        tpm_column="transcript_tpm" if "transcript_tpm" in columns else None,
+    ).set_index("peptide")
+    if "alt_tpm" in columns and "protein_synthesis_rate" in estimates:
+        # Allele-specific synthesis needs transcript-resolved RNA, not bulk gene TPM.
+        alternate = topiary.predict_protein_synthesis_rate(
+            peptide_transcripts,
+            transcript_tpm=transcript_tpm,
+            transcript_translation=transcript_translation,
+            translation_units=translation_units,
+            tpm_column="alt_tpm",
+        ).set_index("peptide")
+        if not alternate.index.equals(estimates.index):
+            raise ValueError("Topiary returned inconsistent peptide keys for allele-specific synthesis")
+        estimates["alt_protein_synthesis_rate"] = alternate["protein_synthesis_rate"]
+
+    if not estimates.index.is_unique:
+        raise ValueError("Topiary returned multiple estimates for the same peptide")
+    by_peptide = estimates.to_dict(orient="index")
+    annotated = []
+    for row in candidates:
+        peptide = str(row["peptide"]).strip()
+        if peptide not in by_peptide:
+            raise ValueError(f"No transcript mapping for candidate peptide {peptide!r}")
+        annotated.append({**row, **by_peptide[peptide], "translation_units": translation_units})
+    return annotated
+
+
 def run_rna_harmonization(
     candidates_tsv: str | Path,
     output_dir: str | Path,
@@ -719,6 +810,10 @@ def run_rna_harmonization(
     cancer_type: str = "",
     gene_tpm_tsv: str | Path | None = None,
     oncoref_tsv: str | Path | None = None,
+    peptide_transcripts_tsv: str | Path | None = None,
+    transcript_tpm_tsv: str | Path | None = None,
+    transcript_translation_tsv: str | Path | None = None,
+    translation_units: str | None = None,
     flagstat_path: str | Path | None = None,
     proteins_tsv: str | Path | None = None,
     flank_length: int = 15,
@@ -739,6 +834,14 @@ def run_rna_harmonization(
         Optional two-column (``gene``, ``tpm``/``gene_tpm``) expression table.
     oncoref_tsv : str or Path or None, optional
         Optional local OncoRef quantile TSV.
+    peptide_transcripts_tsv : str or Path or None, optional
+        Peptide and transcript_id pairs. Defaults to the candidate table.
+    transcript_tpm_tsv : str or Path or None, optional
+        Transcript TPM and optional alternate-allele TPM.
+    transcript_translation_tsv : str or Path or None, optional
+        Transcript estimates to aggregate with Topiary.
+    translation_units : str or None, optional
+        Required scale when providing transcript translation estimates.
     flagstat_path : str or Path or None, optional
         Optional ``samtools flagstat`` text output file.
     proteins_tsv : str or Path or None, optional
@@ -761,7 +864,7 @@ def run_rna_harmonization(
     if gene_tpm_tsv is not None and Path(gene_tpm_tsv).is_file():
         for rec in load_tsv_records(gene_tpm_tsv):
             g = str(rec.get("gene") or rec.get("gene_symbol") or rec.get("gene_name") or "").strip().upper()
-            v = _safe_float(rec.get("gene_tpm") if "gene_tpm" in rec else rec.get("tpm"))
+            v = _safe_float(rec.get("tpm", rec.get("gene_tpm")))
             if g and _is_finite_number(v):
                 gene_tpm_map[g] = v
 
@@ -777,12 +880,13 @@ def run_rna_harmonization(
     if flagstat_path is not None and Path(flagstat_path).is_file():
         flagstat_obj = parse_samtools_flagstat(Path(flagstat_path).read_text(encoding="utf-8", errors="replace"))
 
-    genes_present = {
-        str(r.get("gene") or r.get("gene_symbol") or "").strip().upper()
-        for r in rows
-        if str(r.get("gene") or r.get("gene_symbol") or "").strip()
-    }
-    oncoref_q = load_oncoref_quantiles(cancer_type, genes=genes_present or None, table_path=oncoref_tsv)
+    genes_present: set[str] = set()
+    for row in rows:
+        symbol = _lookup_key(row, "gene", "gene_symbol", "gene_name").upper()
+        if symbol:
+            genes_present.add(symbol)
+            genes_present.update(symbol.split("--"))
+    oncoref_q = load_oncoref_quantiles(cancer_type, genes=genes_present, table_path=oncoref_tsv)
 
     annotated, calibration = harmonize_rna_expression(
         rows,
@@ -794,6 +898,17 @@ def run_rna_harmonization(
         flank_length=flank_length,
     )
 
+    if peptide_transcripts_tsv or transcript_tpm_tsv or transcript_translation_tsv or translation_units:
+        if not transcript_translation_tsv or not translation_units:
+            raise ValueError("Transcript annotation requires --transcript-translation and --translation-units")
+        pd = importlib.import_module("pandas")
+        annotated = annotate_protein_synthesis(
+            annotated,
+            peptide_transcripts=pd.read_csv(peptide_transcripts_tsv or cand_path, sep="\t", comment="#"),
+            transcript_tpm=pd.read_csv(transcript_tpm_tsv, sep="\t", comment="#") if transcript_tpm_tsv else None,
+            transcript_translation=pd.read_csv(transcript_translation_tsv, sep="\t", comment="#"),
+            translation_units=translation_units,
+        )
     out_tsv = write_tsv_records(annotated, out_root / f"{eff_sample}_rna_harmonized.tsv")
     cal_json = out_root / "rna_library_calibration.json"
     cal_json.write_text(json.dumps(calibration.to_dict(), indent=2) + "\n", encoding="utf-8")

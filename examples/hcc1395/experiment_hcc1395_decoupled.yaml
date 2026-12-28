@@ -25,7 +25,7 @@ tsamerge:
   strict_provenance: true
 
 prioritization:
-  preset: gated_multi_el_rna
+  preset: rna_filtered_multi_el
   rna_gate: patient_alt_tpm_025
   min_alt_tpm: 0.25
   min_gene_tpm: 5.0

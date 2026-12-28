@@ -52,11 +52,11 @@ def test_decoupled_experiment_spec_schema_and_validation() -> None:
     assert auto_dec.tsamerge_keep_all_peptides is True
     assert auto_dec.tsamerge_flank_length == 15
 
-    # Standard mode preserves legacy defaults
+    # Extract the same context in both modes.
     std = ExperimentSpec.from_dict({"name": "std"})
     assert std.benchmark_mode == "standard"
     assert std.tsamerge_keep_all_peptides is False
-    assert std.tsamerge_flank_length == 5
+    assert std.tsamerge_flank_length == 15
 
     # Fail loudly on invalid config values
     with pytest.raises(ValueError, match="benchmark_mode"):
@@ -99,14 +99,14 @@ def test_rna_harmonization_pcr_duplicate_invariance_and_subclonal_lr_rescue() ->
 
     # Same empirical reads/TPM (~9.5-9.9) despite 5.1x raw read-pair difference
     colo_loci = [
-        {"mutation_id": "m1", "gene_tpm": 10.0, "ilmn_tot_reads": 99.0},
-        {"mutation_id": "m2", "gene_tpm": 20.0, "ilmn_tot_reads": 198.0},
-        {"mutation_id": "m3", "gene_tpm": 50.0, "ilmn_tot_reads": 496.0},
+        {"mutation_id": "m1", "tpm": 10.0, "n_tot_reads": 99.0},
+        {"mutation_id": "m2", "tpm": 20.0, "n_tot_reads": 198.0},
+        {"mutation_id": "m3", "tpm": 50.0, "n_tot_reads": 496.0},
     ]
     hcc_loci = [
-        {"mutation_id": "h1", "gene_tpm": 10.0, "ilmn_tot_reads": 94.5},
-        {"mutation_id": "h2", "gene_tpm": 20.0, "ilmn_tot_reads": 189.0},
-        {"mutation_id": "h3", "gene_tpm": 50.0, "ilmn_tot_reads": 472.5},
+        {"mutation_id": "h1", "tpm": 10.0, "n_tot_reads": 94.5},
+        {"mutation_id": "h2", "tpm": 20.0, "n_tot_reads": 189.0},
+        {"mutation_id": "h3", "tpm": 50.0, "n_tot_reads": 472.5},
     ]
     cal_colo = calibrate_rna_library(colo_loci, sample_id="COLO829", flagstat=fs_colo)
     cal_hcc = calibrate_rna_library(hcc_loci, sample_id="HCC1395", flagstat=fs_hcc)
@@ -115,7 +115,7 @@ def test_rna_harmonization_pcr_duplicate_invariance_and_subclonal_lr_rescue() ->
     assert 0.19 <= cal_colo.alt_reads_gt1_equiv_alt_tpm <= 0.22
     assert 0.19 <= cal_hcc.alt_reads_gt1_equiv_alt_tpm <= 0.22
 
-    # Realistic subclonal RING1 (3.4% RNA VAF, alt_TPM=0.35), PacBio-only STK3 frameshift (0 ILMN, 196 PB), and unexpressed decoy
+    # Realistic subclonal RING1 (3.4% RNA VAF, alt_tpm=0.35), PacBio-only STK3 frameshift (0 ILMN, 196 PB), and unexpressed decoy
     candidates = [
         {
             "peptide": "FRPHHLLV",
@@ -156,7 +156,7 @@ def test_rna_harmonization_pcr_duplicate_invariance_and_subclonal_lr_rescue() ->
         candidates,
         sample_id="HCC1395",
         gene_tpm_by_gene={"RING1": 10.3, "STK3": 15.0, "SILENT": 0.05},
-        ilmn_support={"RING1_SNV": (3.4, 100.0), "STK3_FS": (0.0, 0.0), "SILENT_SNV": (0.0, 10.0)},
+        ilmn_support={"RING1_SNV": (3, 88), "STK3_FS": (0.0, 0.0), "SILENT_SNV": (0.0, 10.0)},
         lr_support={"STK3_FS": 196.0},
         oncoref_quantiles={
             "RING1": {"p50": 14.0, "p80": 22.0},
@@ -169,18 +169,18 @@ def test_rna_harmonization_pcr_duplicate_invariance_and_subclonal_lr_rescue() ->
     )
     by_pep = {r["peptide"]: r for r in annotated}
 
-    # RING1 subclonal hit: alt_TPM ~= 0.35 -> passes alt_TPM >= 0.25, fails >= 0.50
+    # RING1 subclonal hit: alt_tpm ~= 0.35 -> passes alt_tpm >= 0.25, fails >= 0.50
     assert abs(by_pep["FRPHHLLV"]["alt_tpm"] - 0.3502) < 0.01
     assert evaluate_rna_gate(by_pep["FRPHHLLV"], "patient_alt_tpm_025") is True
     assert evaluate_rna_gate(by_pep["FRPHHLLV"], "patient_alt_tpm_025", min_alt_tpm=0.50) is False
 
-    # STK3 PacBio-only hit: 0 ILMN reads, rescued by 196 PacBio reads into alt_TPM and any_alt_reads!
-    assert by_pep["STKTHREEFS"]["ilmn_alt_reads"] == 0.0
-    assert by_pep["STKTHREEFS"]["lr_alt_reads"] == 196.0
-    assert by_pep["STKTHREEFS"]["any_alt_reads"] == 196.0
+    # STK3 PacBio-only hit: 0 ILMN reads, rescued by 196 PacBio reads into alt_tpm and n_alt_reads!
+    assert by_pep["STKTHREEFS"]["n_ilmn_alt_reads"] == 0.0
+    assert by_pep["STKTHREEFS"]["n_lr_alt_reads"] == 196.0
+    assert by_pep["STKTHREEFS"]["n_alt_reads"] == 196.0
     assert by_pep["STKTHREEFS"]["alt_tpm"] > 1.0
     assert evaluate_rna_gate(by_pep["STKTHREEFS"], "patient_alt_tpm_025") is True
-    assert evaluate_rna_gate(by_pep["STKTHREEFS"], "patient_any_alt_gt1") is True
+    assert evaluate_rna_gate(by_pep["STKTHREEFS"], "patient_n_alt_reads_gt1") is True
 
     # DNA-only OncoRef p80 >= 2.0 keeps both hits and drops SILENT
     assert evaluate_rna_gate(by_pep["FRPHHLLV"], "oncoref_p80_2") is True
@@ -198,7 +198,7 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
             "c_flank": "G",
             "wt_peptide": "FRPHHLLA",
             "alt_tpm": 0.35,
-            "gene_tpm": 10.3,
+            "tpm": 10.3,
             "mutation_id": "RING1",
             "source_runs": "nextneopi,isovar",
         },
@@ -208,7 +208,7 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
             "c_flank": "C" * 15,
             "wt_peptide": "STRONGNINA",
             "alt_tpm": 4.2,
-            "gene_tpm": 25.0,
+            "tpm": 25.0,
             "mutation_id": "BRAF",
             "source_runs": "varcode,isovar",
         },
@@ -218,7 +218,7 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
             "c_flank": "C" * 15,
             "wt_peptide": "",
             "alt_tpm": 2.0,
-            "gene_tpm": 12.0,
+            "tpm": 12.0,
             "mutation_id": "CDKN2A",
             "source_runs": "exacto",
         },
@@ -251,20 +251,20 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
     def fake_scorer(pred_name: str, elig: Any, _sup_alleles: Any) -> dict[str, dict[str, Any]]:
         peps = [r["peptide"] for r in elig]
         call_log.append((pred_name, peps))
-        if pred_name == "mhcflurry_flank":
+        if pred_name == "mhcflurry":
             return {
-                "FRPHHLLV": {"mf_flank_pres_pct": 0.16, "mf_flank_proc": 0.8},
-                "STRONGNINE": {"mf_flank_pres_pct": 0.40, "mf_flank_proc": 0.7},
-                "FIFTEENMERPEPTI": {"mf_flank_pres_pct": 8.0, "mf_flank_proc": 0.2},  # fails <=3% screen!
+                "FRPHHLLV": {"mhcflurry_pres_pr": 0.16, "mhcflurry_proc": 0.8},
+                "STRONGNINE": {"mhcflurry_pres_pr": 0.40, "mhcflurry_proc": 0.7},
+                "FIFTEENMERPEPTI": {"mhcflurry_pres_pr": 8.0, "mhcflurry_proc": 0.2},  # fails <=3% screen!
             }
-        if pred_name == "netmhcpan42_el":
-            return {p: {"nmp42_el_pct": 0.5 if p != "FIFTEENMERPEPTI" else 9.0} for p in peps}
+        if pred_name == "netmhcpan_el":
+            return {p: {"netmhcpan_el_pr": 0.5 if p != "FIFTEENMERPEPTI" else 9.0} for p in peps}
         if pred_name == "pepsickle":
             return {p: {"pepsickle_human_cterm": 0.7} for p in peps}
         if pred_name == "netcleave_i":
-            return {p: {"netcleave_i_score": 0.65} for p in peps}
+            return {p: {"netcleave_i": 0.65} for p in peps}
         if pred_name == "bigmhc_el":
-            return {p: {"bigmhc_el_score": 0.92} for p in peps}
+            return {p: {"bigmhc_el": 0.92} for p in peps}
         if pred_name == "calis":
             return {p: {"calis_score": 0.1 if p == "FRPHHLLV" else 0.9} for p in peps}
         return {}
@@ -273,7 +273,7 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
     scored, st1 = runner.run_two_tier_sweep(
         rows,
         alleles,
-        tier_a_predictors=("mhcflurry_flank", "netmhcpan42_el", "pepsickle", "calis"),
+        tier_a_predictors=("mhcflurry", "netmhcpan_el", "pepsickle", "calis"),
         tier_b_predictors=("netcleave_i",),
         heavy_predictors=("bigmhc_el",),
         tier_b_screen_pct=3.0,
@@ -293,7 +293,7 @@ def test_two_tier_checkpointed_scorer_guards_flank_safety_and_resume(tmp_path: P
     _scored2, st2 = runner.run_two_tier_sweep(
         rows,
         alleles,
-        tier_a_predictors=("mhcflurry_flank", "netmhcpan42_el", "pepsickle", "calis"),
+        tier_a_predictors=("mhcflurry", "netmhcpan_el", "pepsickle", "calis"),
         tier_b_predictors=("netcleave_i",),
         heavy_predictors=("bigmhc_el",),
     )
@@ -436,7 +436,8 @@ def test_decoupled_cli_and_colo829_hcc1395_end_to_end_integration(tmp_path: Path
         by_id = plan.step_map()
         tsm_step = by_id[plan.tsamerge_step_id]
         assert "--keep-all-peptides" in tsm_step.shell_command
-        assert "--mhcflurry-use-flanks" in tsm_step.shell_command
+        assert "--mhcflurry-no-flanks" not in tsm_step.command
+        assert tsm_step.command[tsm_step.command.index("--flank-length") + 1] == "15"
 
         rna_sid = f"s4a_rna_harmonize_{name.lower()}"
         prio_sid = f"s4b_prioritize_{name.lower()}"
@@ -462,11 +463,11 @@ def test_decoupled_cli_and_colo829_hcc1395_end_to_end_integration(tmp_path: Path
                 "protein_id": "P1",
                 "n_flank": "AAAAA",
                 "c_flank": "CCCCC",
-                "gene_tpm": 10.3,
-                "ilmn_alt_reads": 3.4,
-                "ilmn_tot_reads": 100.0,
-                "mf_flank_pres_pct": 0.16,
-                "nmp42_el_pct": 0.45,
+                "tpm": 10.3,
+                "n_ilmn_alt_reads": 3,
+                "n_tot_reads": 88,
+                "mhcflurry_pres_pr": 0.16,
+                "netmhcpan_el_pr": 0.45,
                 "source_runs": "isovar_ilmn,lens",
             },
             {
@@ -478,12 +479,12 @@ def test_decoupled_cli_and_colo829_hcc1395_end_to_end_integration(tmp_path: Path
                 "protein_id": "P2",
                 "n_flank": "NNNNN",
                 "c_flank": "DDDDD",
-                "gene_tpm": 15.0,
-                "ilmn_alt_reads": 0.0,
-                "ilmn_tot_reads": 0.0,
-                "lr_alt_reads": 196.0,
-                "mf_flank_pres_pct": 0.22,
-                "nmp42_el_pct": 0.80,
+                "tpm": 15.0,
+                "n_ilmn_alt_reads": 0.0,
+                "n_tot_reads": 0.0,
+                "n_lr_alt_reads": 196.0,
+                "mhcflurry_pres_pr": 0.22,
+                "netmhcpan_el_pr": 0.80,
                 "source_runs": "exacto_pacbio",
             },
         ],

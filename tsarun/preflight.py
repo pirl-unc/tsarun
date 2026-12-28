@@ -517,13 +517,13 @@ def run_preflight(
 
     py_pkgs = _probe_python_packages()
 
-    # Verify installed tsamerge supports `--runs` (>= 0.6.14) when a tsamerge step is planned
+    # Verify installed tsamerge supports canonical predictor columns (>= 0.6.17) when a tsamerge step is planned
     if plan.tsamerge_step_id and backend == "local":
         try:
             ver_s = importlib.metadata.version("tsamerge")
             parts = tuple(int(tok) for tok in ver_s.split(".")[:3] if tok.isdigit())
-            if parts < (0, 6, 14):
-                msg = f"Installed tsamerge=={ver_s} does not support `--runs` (requires >= 0.6.14)"
+            if parts < (0, 6, 17):
+                msg = f"Installed tsamerge=={ver_s} lacks canonical score columns (requires >= 0.6.17)"
                 checks.append(CheckItem(name="tsamerge_version", kind="python_pkg", status="blocker", detail=msg))
                 blockers.append(msg)
         except importlib.metadata.PackageNotFoundError:

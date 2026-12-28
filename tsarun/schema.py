@@ -17,6 +17,14 @@ from typing import Any
 
 import yaml
 
+from .prioritize import (
+    DEFAULT_TIER_A_PREDICTORS,
+    DEFAULT_TIER_B_PREDICTORS,
+    PREDICTOR_CONSTRAINTS,
+    PRIORITIZATION_PRESETS,
+)
+from .rna import RNA_FILTER_PRESETS, TRANSLATION_UNITS, VALID_ONCOREF_QUANTILES
+
 _NAT_SORT_RE = re.compile(r"(\d+)")
 
 VALID_SOURCE_KINDS: frozenset[str] = frozenset(
@@ -1161,31 +1169,14 @@ class TrackSpec:
 class PrioritizationSpec:
     """Declarative Stage-4b decoupled prioritization sweep & RNA gating settings."""
 
-    preset: str = "practical_100pct"  # practical_100pct, gated_multi_el_rna, custom
+    preset: str = "practical_100pct"  # practical_100pct, rna_filtered_multi_el, custom
     rna_gate: str = "patient_alt_tpm_025"
     min_alt_tpm: float = 0.25
     min_gene_tpm: float = 0.0
     oncoref_quantile: str = "p80"
     oncoref_min_tpm: float = 2.0
-    tier_a_predictors: tuple[str, ...] = (
-        "mhcflurry_noflank",
-        "mhcflurry_flank",
-        "mhcflurry_wt",
-        "netmhcpan42_el",
-        "netmhcpan42_ba",
-        "mixmhcpred",
-        "pepsickle",
-        "cavaco_halflife",
-    )
-    tier_b_predictors: tuple[str, ...] = (
-        "netmhcpan41",
-        "netmhc4",
-        "netmhcstabpan",
-        "mhcprime",
-        "netcleave_i",
-        "deeptap",
-        "netmhcpan42_wt",
-    )
+    tier_a_predictors: tuple[str, ...] = DEFAULT_TIER_A_PREDICTORS
+    tier_b_predictors: tuple[str, ...] = DEFAULT_TIER_B_PREDICTORS
     tier_b_screen_pct: float = 3.0
     heavy_predictors: tuple[str, ...] = ()
     heavy_screen_pct: float = 1.0
@@ -1196,23 +1187,31 @@ class PrioritizationSpec:
     flagstat_file: str = ""
     gene_tpm_tsv: str = ""
     oncoref_tsv: str = ""
+    peptide_transcripts_tsv: str = ""
+    transcript_tpm_tsv: str = ""
+    transcript_translation_tsv: str = ""
+    translation_units: str = ""
 
     def __post_init__(self) -> None:
         preset = str(self.preset or "practical_100pct").strip().lower()
-        if preset not in {"practical_100pct", "gated_multi_el_rna", "custom"}:
-            raise ValueError(
-                f"Unsupported prioritization preset {self.preset!r}; expected 'practical_100pct', 'gated_multi_el_rna', or 'custom'"
-            )
+        if preset not in PRIORITIZATION_PRESETS:
+            raise ValueError(f"Unsupported prioritization preset {self.preset!r}. Expected {PRIORITIZATION_PRESETS}")
         object.__setattr__(self, "preset", preset)
+        predictors = self.tier_a_predictors + self.tier_b_predictors + self.heavy_predictors
+        unknown = set(predictors).difference(PREDICTOR_CONSTRAINTS)
+        if unknown:
+            raise ValueError(f"Unknown predictors: {sorted(unknown)}")
+        if self.transcript_translation_tsv or self.transcript_tpm_tsv or self.peptide_transcripts_tsv or self.translation_units:
+            if not self.transcript_translation_tsv or self.translation_units not in TRANSLATION_UNITS:
+                raise ValueError(f"Supply transcript_translation_tsv and translation_units in {TRANSLATION_UNITS}")
 
         gate = str(self.rna_gate or "patient_alt_tpm_025").strip().lower()
-        valid_gates = {"none", "patient_alt_tpm_025", "patient_any_alt_gt1", "patient_gene_tpm_5", "oncoref_p80_2"}
-        if gate not in valid_gates:
-            raise ValueError(f"Unsupported rna_gate {self.rna_gate!r}; expected one of {sorted(valid_gates)}")
+        if gate not in RNA_FILTER_PRESETS:
+            raise ValueError(f"Unsupported rna_gate {self.rna_gate!r}. Expected {RNA_FILTER_PRESETS}")
         object.__setattr__(self, "rna_gate", gate)
 
         oq = str(self.oncoref_quantile or "p80").strip().lower()
-        if oq not in {"p50", "p60", "p80", "p90"}:
+        if oq not in VALID_ONCOREF_QUANTILES:
             raise ValueError(f"Unsupported oncoref_quantile {self.oncoref_quantile!r}; expected p50/p60/p80/p90")
         object.__setattr__(self, "oncoref_quantile", oq)
 
@@ -1250,6 +1249,10 @@ class PrioritizationSpec:
             flagstat_file=str(data.get("flagstat_file") or ""),
             gene_tpm_tsv=str(data.get("gene_tpm_tsv") or ""),
             oncoref_tsv=str(data.get("oncoref_tsv") or ""),
+            peptide_transcripts_tsv=str(data.get("peptide_transcripts_tsv") or ""),
+            transcript_tpm_tsv=str(data.get("transcript_tpm_tsv") or ""),
+            transcript_translation_tsv=str(data.get("transcript_translation_tsv") or ""),
+            translation_units=str(data.get("translation_units") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1268,7 +1271,20 @@ class PrioritizationSpec:
             "include_immunogenicity_tier": self.include_immunogenicity_tier,
             "min_cleavage_c_flank": self.min_cleavage_c_flank,
         }
-        for k in ("cache_dir", "ms_truth_file", "flagstat_file", "gene_tpm_tsv", "oncoref_tsv"):
+        for k in ("cache_dir", "ms_truth_file", "translation_units"):
+            val = getattr(self, k)
+            if val:
+                out[k] = val
+        out.update(self.rna_input_files())
+        return out
+
+    def rna_input_files(self) -> dict[str, str]:
+        """Return the external RNA annotation inputs to stage with the candidate table."""
+        out = {}
+        for k in (
+            "flagstat_file", "gene_tpm_tsv", "oncoref_tsv", "peptide_transcripts_tsv",
+            "transcript_tpm_tsv", "transcript_translation_tsv",
+        ):
             val = getattr(self, k)
             if val:
                 out[k] = val
@@ -1362,7 +1378,7 @@ class ExperimentSpec:
     tsamerge_score_netmhcpan: bool = False
     tsamerge_selection_mode: str = "union"
     tsamerge_keep_all_peptides: bool = False
-    tsamerge_flank_length: int = 5
+    tsamerge_flank_length: int = 15
     tsamerge_pdf_report: bool = True
     tsamerge_strict_provenance: bool = False
     tsamerge_extra_args: tuple[str, ...] = ()
@@ -1425,7 +1441,7 @@ class ExperimentSpec:
         raw_sel = data.get("selection")
 
         default_keep_all = is_decoupled
-        default_flank_len = 15 if is_decoupled else 5
+        default_flank_len = 15
         raw_flank = merge_cfg.get("flank_length", data.get("tsamerge_flank_length", default_flank_len))
 
         return cls(

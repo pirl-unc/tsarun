@@ -1,6 +1,6 @@
 """tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from .builders import (
     BuiltCommand,
@@ -65,6 +65,7 @@ from .prioritize import (
     default_mhctools_scorer,
     filter_peptides_for_predictor,
     normalize_mhc_allele,
+    predictor_scores,
     score_and_prioritize_candidates,
 )
 from .report import (
@@ -80,9 +81,11 @@ from .report import (
 )
 from .rna import (
     RNA_FILTER_PRESETS,
+    TRANSLATION_UNITS,
     VALID_ONCOREF_QUANTILES,
     FlagstatSummary,
     RnaLibraryCalibration,
+    annotate_protein_synthesis,
     calibrate_rna_library,
     evaluate_rna_gate,
     extend_peptide_flanks_from_proteins,
@@ -217,6 +220,7 @@ __all__ = [
     "PreflightReport",
     "PrioritizationSpec",
     "RNA_FILTER_PRESETS",
+    "TRANSLATION_UNITS",
     "ResourceSpec",
     "RnaLibraryCalibration",
     "RunMonitor",
@@ -267,6 +271,7 @@ __all__ = [
     "build_stage3_epitope_command",
     "build_tsamerge_command",
     "build_verify_ms_command",
+    "annotate_protein_synthesis",
     "calibrate_rna_library",
     "check_gcp_credentials_project",
     "check_gcs_step_complete",
@@ -301,6 +306,7 @@ __all__ = [
     "normalize_data_source",
     "normalize_gcs_prefix",
     "normalize_mhc_allele",
+    "predictor_scores",
     "normalize_sequencing",
     "normalize_timepoints",
     "parse_samtools_flagstat",

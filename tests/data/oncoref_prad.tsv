@@ -1,0 +1,5 @@
+# OncoRef data-v5.23.33, PRAD cohort_expression_proxy, linear TPM
+gene_symbol	oncoref_p50	oncoref_p60	oncoref_p80	oncoref_p90
+GAPDH	2047.7805	2205.6233	2599.0378	2956.76
+PRAME	0.10500904	0.19334204	0.8700713	3.1529882
+TP53	38.09582	40.861855	49.692665	59.434643
