@@ -8,7 +8,7 @@ import io
 import json
 import shlex
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -578,6 +578,10 @@ class _PlanBuilder:
                 precomputed=run.precomputed,
                 metadata=run.metadata,
             )
+        prio = self.experiment.prioritization
+        if self.experiment.run_tsamerge and prio and prio.translation_units:
+            # The post-merge step consumes these settings. SourceRun's columns stay unchanged.
+            run = replace(run, metadata={**run.metadata, "post_merge_translation_units": prio.translation_units})
         self.seen_run_ids.add(run.run_id)
         self.tsa_runs.append(run)
 
@@ -1717,11 +1721,12 @@ class _PlanBuilder:
                     input_files={
                         "candidates_tsv": merge_outs["clean_peptides_tsv"],
                         "proteins_tsv": merge_outs["clean_proteins_tsv"],
+                        **(self.experiment.prioritization.rna_input_files() if self.experiment.prioritization else {}),
                     },
                     outputs=built_rna.outputs,
                     required_binaries=built_rna.required_binaries,
                     resources=ResourceSpec(cpus=2, memory_gb=8, disk_gb=10),
-                    notes="Stage-4a empirical RNA locus calibration (reads/TPM), alt_TPM/OncoRef annotation, and 15-aa flank extension.",
+                    notes="Calibrate RNA read depth, annotate alt_tpm and OncoRef quantiles, and extract peptide flanks.",
                 )
             )
 
@@ -1733,10 +1738,19 @@ class _PlanBuilder:
             )
             prio_dep = rna_step.step_id if rna_step is not None else tsamerge_sid
             prio_sid = _slug(f"s4b_prioritize_{self.case.sample_id}")
+            prioritization = self.experiment.prioritization
+            if self.experiment.tsamerge_flank_length == 0:
+                prioritization = replace(
+                    prioritization,
+                    tier_a_predictors=tuple(dict.fromkeys(
+                        "mhcflurry_no_flank" if name == "mhcflurry" else name
+                        for name in prioritization.tier_a_predictors
+                    )),
+                )
             built_prio = build_prioritize_command(
                 case=self.case,
                 candidates_tsv=prio_in_tsv,
-                prioritization=self.experiment.prioritization,
+                prioritization=prioritization,
                 out_dir=self.out_dir,
                 site=self.site,
             )

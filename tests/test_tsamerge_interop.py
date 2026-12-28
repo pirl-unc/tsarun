@@ -9,7 +9,7 @@ from pathlib import Path
 
 from tsarun.planner import TSAMERGE_MANIFEST_FIELDS, plan_experiment
 from tsarun.runners import write_script_bundle
-from tsarun.schema import ExperimentSpec, PatientCase, TrackSpec
+from tsarun.schema import ExperimentSpec, PatientCase, PrioritizationSpec, TrackSpec
 
 
 def _write_topiary_fragment_tsv(
@@ -83,6 +83,9 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     )
     exp = ExperimentSpec(
         name="interop",
+        prioritization=PrioritizationSpec(
+            transcript_translation_tsv="translation.tsv", translation_units="ln_compositional_regression_residual",
+        ),
         tracks=(
             TrackSpec(run_id="truth_ilmn_varcode_t0", data_source="SMaHT_DAC_truthset", genomics="", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN",), timepoints=("T0",)),
             TrackSpec(run_id="mag_hyb_varcode_t0", genomics="magnetar", orf_method="varcode", epitope_method="topiary", sequencing=("ILMN", "PacBio"), timepoints=("T0",)),
@@ -149,6 +152,8 @@ def test_tsarun_manifest_schema_and_live_tsamerge_roundtrip(tmp_path: Path) -> N
     recs_tsv, runs_tsv = load_runs_manifest(summary.runs_tsv)
     assert len(runs_json) == 5
     assert len(runs_tsv) == 5
+    for run in [*runs_json, *runs_tsv]:
+        assert run.metadata["post_merge_translation_units"] == "ln_compositional_regression_residual"
     assert len(recs_json) == 5
     assert [r.run_id for r in runs_json] == [r.run_id for r in runs_tsv]
 

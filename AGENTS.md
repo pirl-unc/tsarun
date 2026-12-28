@@ -65,3 +65,11 @@ Before considering any task complete:
   - Keep emitted `runs.json` / `runs.tsv` manifests 100% schema-compatible with `tsamerge.adapters.load_runs_manifest` and `tsamerge.runs.SourceRun`.
   - Default execution mode must be safe/non-destructive (`script` / dry-run bundle emission) unless the user explicitly asks to execute locally (`--backend local`) or dispatch remote compute (`--backend runplz`).
 - Keep `pyproject.toml` `version` and `tsarun/__init__.py` `__version__` synchronized on every PR.
+
+### Predictor and expression columns
+
+- Follow [tsamerge](https://github.com/pirl-unc/tsamerge)'s `format_predictor_column` convention. Use lowercase `<tool>_<metric>[_pr][_no_flank]`. A percentile rank ends in `_pr` before any flank suffix. Default to 15 amino acids on either side. Only an explicit omission gets `_no_flank`, as in `mhcflurry_pres_pr_no_flank`.
+- Keep `mhcflurry_pres`, `mhcflurry_pres_pr`, `mhcflurry_proc`, `mhcflurry_ba` and `mhcflurry_ba_pr` distinct. Use `netmhcpan_el`, `netmhcpan_el_pr`, `netmhcpan_ba` and `netmhcpan_ba_pr`. Reserve versioned prefixes for side-by-side comparisons. Keep affinity in nM and half-life in hours.
+- Other examples include `mixmhcpred_score`, `mixmhcpred_pr`, `netmhcstabpan_hl`, `netmhcstabpan_pr`, `mhcprime_score`, `mhcprime_pr`, `bigmhc_el`, `bigmhc_im`, `caphla_el`, `caphla_ba`, `pepsickle_human_cterm`, `netcleave_i` and `deeptap`.
+- Use `tpm` for bulk gene expression, `alt_tpm` for alternate-allele expression and `peptide_tpm` for RNA from encoding transcripts. Read counts are integers named `n_alt_reads`, `n_ilmn_alt_reads`, `n_lr_alt_reads` and `n_tot_reads`. Keep `rna_vaf` and cohort `oncoref_p50`, `oncoref_p60`, `oncoref_p80`, `oncoref_p90` separate.
+- Use Topiary for transcript aggregation. State the translation scale explicitly with `ln_`, `log2_` or `linear_`, or supply precomputed `relative_translation_weight`. Reserve `protein_synthesis_rate` and `alt_protein_synthesis_rate` for calibrated production, `relative_protein_synthesis_rate` for weighted TPM, and `protein_abundance` for measured steady-state protein. Preserve missing values independently of measured zeros.

@@ -21,8 +21,8 @@ RUN curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google
 
 RUN pip install --upgrade pip \
     && pip install \
-        "tsarun>=0.6.0" \
-        "tsamerge>=0.6.14" \
+        "tsarun>=0.7.0" \
+        "tsamerge>=0.6.17" \
         "runplz>=5.25.0" \
         topiary isovar varcode oncoref vaxrank mhcflurry cwltool miniwdl
 

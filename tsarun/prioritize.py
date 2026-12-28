@@ -29,29 +29,27 @@ LOGGER = logging.getLogger(__name__)
 
 PRIORITIZATION_PRESETS: tuple[str, ...] = (
     "practical_100pct",
-    "gated_multi_el_rna",
+    "rna_filtered_multi_el",
     "custom",
 )
 
 DEFAULT_TIER_A_PREDICTORS: tuple[str, ...] = (
-    "mhcflurry_noflank",
-    "mhcflurry_flank",
+    "mhcflurry",
     "mhcflurry_wt",
-    "netmhcpan42_el",
-    "netmhcpan42_ba",
+    "netmhcpan_el",
+    "netmhcpan_ba",
     "mixmhcpred",
     "pepsickle",
     "cavaco_halflife",
 )
 
 DEFAULT_TIER_B_PREDICTORS: tuple[str, ...] = (
-    "netmhcpan41",
     "netmhc4",
     "netmhcstabpan",
     "mhcprime",
     "netcleave_i",
     "deeptap",
-    "netmhcpan42_wt",
+    "netmhcpan_wt",
 )
 
 DEFAULT_HEAVY_PREDICTORS: tuple[str, ...] = (
@@ -135,19 +133,19 @@ class PredictorConstraint:
 
 
 PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
-    "mhcflurry_noflank": PredictorConstraint(
-        name="mhcflurry_noflank",
+    "mhcflurry_no_flank": PredictorConstraint(
+        name="mhcflurry_no_flank",
         tier="tier_a",
-        score_column="mf_noflank_pres_pct",
+        score_column="mhcflurry_pres_pr_no_flank",
         min_length=8,
         max_length=15,
         higher_is_better=False,
         notes="MHCflurry presentation percentile rank without flanks.",
     ),
-    "mhcflurry_flank": PredictorConstraint(
-        name="mhcflurry_flank",
+    "mhcflurry": PredictorConstraint(
+        name="mhcflurry",
         tier="tier_a",
-        score_column="mf_flank_pres_pct",
+        score_column="mhcflurry_pres_pr",
         min_length=8,
         max_length=15,
         requires_flanks=True,
@@ -157,7 +155,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "mhcflurry_proc": PredictorConstraint(
         name="mhcflurry_proc",
         tier="tier_a",
-        score_column="mf_flank_proc",
+        score_column="mhcflurry_proc",
         min_length=8,
         max_length=15,
         requires_allele=False,
@@ -168,26 +166,26 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "mhcflurry_wt": PredictorConstraint(
         name="mhcflurry_wt",
         tier="tier_a",
-        score_column="mf_wt_aff_nm",
+        score_column="mhcflurry_wt_ba",
         min_length=8,
         max_length=15,
         requires_wt_peptide=True,
         higher_is_better=False,
         notes="MHCflurry WT counterpart affinity for DAI / agretopicity.",
     ),
-    "netmhcpan42_el": PredictorConstraint(
-        name="netmhcpan42_el",
+    "netmhcpan_el": PredictorConstraint(
+        name="netmhcpan_el",
         tier="tier_a",
-        score_column="nmp42_el_pct",
+        score_column="netmhcpan_el_pr",
         min_length=8,
         max_length=15,
         higher_is_better=False,
         notes="NetMHCpan 4.2 eluted ligand percentile rank.",
     ),
-    "netmhcpan42_ba": PredictorConstraint(
-        name="netmhcpan42_ba",
+    "netmhcpan_ba": PredictorConstraint(
+        name="netmhcpan_ba",
         tier="tier_a",
-        score_column="nmp42_ba_nm",
+        score_column="netmhcpan_ba",
         min_length=8,
         max_length=15,
         higher_is_better=False,
@@ -196,7 +194,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "mixmhcpred": PredictorConstraint(
         name="mixmhcpred",
         tier="tier_a",
-        score_column="mixmhcpred_pct",
+        score_column="mixmhcpred_pr",
         min_length=8,
         max_length=14,
         higher_is_better=False,
@@ -228,7 +226,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "netmhcpan41": PredictorConstraint(
         name="netmhcpan41",
         tier="tier_b",
-        score_column="nmp41_el_pct",
+        score_column="netmhcpan41_el_pr",
         min_length=8,
         max_length=15,
         higher_is_better=False,
@@ -236,7 +234,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "netmhc4": PredictorConstraint(
         name="netmhc4",
         tier="tier_b",
-        score_column="netmhc4_pct",
+        score_column="netmhc4_ba_pr",
         min_length=8,
         max_length=14,
         higher_is_better=False,
@@ -246,7 +244,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "netmhcstabpan": PredictorConstraint(
         name="netmhcstabpan",
         tier="tier_b",
-        score_column="netmhcstabpan_thalf",
+        score_column="netmhcstabpan_hl",
         min_length=8,
         max_length=15,
         higher_is_better=True,
@@ -262,7 +260,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "netcleave_i": PredictorConstraint(
         name="netcleave_i",
         tier="tier_b",
-        score_column="netcleave_i_score",
+        score_column="netcleave_i",
         min_length=8,
         max_length=15,
         requires_allele=False,
@@ -274,16 +272,16 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "deeptap": PredictorConstraint(
         name="deeptap",
         tier="tier_b",
-        score_column="deeptap_score",
+        score_column="deeptap",
         min_length=8,
         max_length=15,
         requires_allele=False,
         higher_is_better=True,
     ),
-    "netmhcpan42_wt": PredictorConstraint(
-        name="netmhcpan42_wt",
+    "netmhcpan_wt": PredictorConstraint(
+        name="netmhcpan_wt",
         tier="tier_b",
-        score_column="nmp42_wt_el_pct",
+        score_column="netmhcpan_wt_el_pr",
         min_length=8,
         max_length=15,
         requires_wt_peptide=True,
@@ -292,7 +290,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "bigmhc_el": PredictorConstraint(
         name="bigmhc_el",
         tier="heavy",
-        score_column="bigmhc_el_score",
+        score_column="bigmhc_el",
         min_length=8,
         max_length=15,
         higher_is_better=True,
@@ -300,7 +298,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "caphla_el": PredictorConstraint(
         name="caphla_el",
         tier="heavy",
-        score_column="caphla_el_score",
+        score_column="caphla_el",
         min_length=8,
         max_length=15,
         higher_is_better=True,
@@ -308,10 +306,10 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "caphla_ba": PredictorConstraint(
         name="caphla_ba",
         tier="heavy",
-        score_column="caphla_ba_score",
+        score_column="caphla_ba",
         min_length=8,
         max_length=15,
-        higher_is_better=True,
+        higher_is_better=False,
     ),
     "calis": PredictorConstraint(
         name="calis",
@@ -341,6 +339,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     ),
     "neoaggbm": PredictorConstraint(
         name="neoaggbm",
+        requires_allele=False,
         tier="immunogenicity",
         score_column="neoaggbm_score",
         min_length=8,
@@ -368,7 +367,7 @@ PREDICTOR_CONSTRAINTS: dict[str, PredictorConstraint] = {
     "bigmhc_im": PredictorConstraint(
         name="bigmhc_im",
         tier="immunogenicity",
-        score_column="bigmhc_im_score",
+        score_column="bigmhc_im",
         min_length=8,
         max_length=15,
         higher_is_better=True,
@@ -446,169 +445,169 @@ def _configure_apple_silicon_torch_guard() -> None:
             pass
 
 
+def predictor_scores(predictor_name: str, result: Any) -> dict[str, Any]:
+    """Extract canonical columns from one mhctools PeptideResult.
+
+    Parameters
+    ----------
+    predictor_name : str
+        Registered tsarun predictor.
+    result : mhctools.PeptideResult
+        Predictions for one peptide, possibly empty.
+
+    Returns
+    -------
+    dict[str, Any]
+        Predictor-specific scores, ranks and alleles. Missing numbers are NaN.
+    """
+    key = predictor_name
+    column = PREDICTOR_CONSTRAINTS[key].score_column
+    if key in {"pepsickle", "netcleave_i"}:
+        cleavage = result.cleavage
+        return {column: _safe_float(cleavage.score) if cleavage is not None else math.nan}
+
+    if key in {"mhcflurry", "mhcflurry_no_flank"}:
+        presentation = result.best_presentation_by_rank or result.presentation
+        allele = presentation.allele if presentation else ""
+        if allele:
+            affinity = next(iter(result.filter(kind="pMHC_affinity", allele=allele)), None)
+        else:
+            affinity = result.affinity
+        processing = result.processing
+        metrics = {
+            "pres": _safe_float(presentation.score) if presentation else math.nan,
+            "pres_pr": _safe_float(presentation.percentile_rank) if presentation else math.nan,
+            "ba": _safe_float(affinity.value) if affinity else math.nan,
+            "ba_pr": _safe_float(affinity.percentile_rank) if affinity else math.nan,
+            "proc": _safe_float(processing.score) if processing else math.nan,
+            "best_allele": allele,
+        }
+        suffix = "_no_flank" if key == "mhcflurry_no_flank" else ""
+        return {f"mhcflurry_{name}{suffix}": value for name, value in metrics.items()}
+
+    if key in {"netmhcpan_el", "netmhcpan41", "netmhcpan_wt", "mixmhcpred", "mhcprime"}:
+        pred = result.best_presentation_by_rank or result.presentation
+        score = _safe_float(pred.score) if pred else math.nan
+        rank = _safe_float(pred.percentile_rank) if pred else math.nan
+        if key in {"mixmhcpred", "mhcprime"}:
+            return {f"{key}_score": score, f"{key}_pr": rank}
+        return {column.removesuffix("_pr"): score, column: rank}
+
+    if key in {"netmhcpan_ba", "netmhc4", "caphla_ba", "mhcflurry_wt"}:
+        pred = result.best_by_value("pMHC_affinity") or result.best_affinity_by_rank
+        base = column.removesuffix("_pr")
+        return {
+            base: _safe_float(pred.value) if pred else math.nan,
+            f"{base}_pr": _safe_float(pred.percentile_rank) if pred else math.nan,
+        }
+
+    if key == "netmhcstabpan":
+        pred = result.stability
+        return {
+            column: _safe_float(pred.value) if pred else math.nan,
+            "netmhcstabpan_pr": _safe_float(pred.percentile_rank) if pred else math.nan,
+        }
+
+    if key == "cavaco_halflife":
+        pred = result.peptide_half_life
+        return {column: _safe_float(pred.value) if pred else math.nan}
+    if key == "mhcflurry_proc":
+        pred = result.processing
+    elif key == "deeptap":
+        pred = result.tap_transport
+    elif key in {"bigmhc_el", "caphla_el"}:
+        pred = result.presentation
+    elif key in {"iedb_foreignness", "weirdo"}:
+        pred = result.foreignness
+    else:
+        pred = result.immunogenicity
+    return {column: _safe_float(pred.score) if pred else math.nan}
+
+
 def default_mhctools_scorer(
     predictor_name: str,
     rows: Sequence[Mapping[str, Any]],
     alleles: Sequence[str],
 ) -> dict[str, dict[str, Any]]:
-    """Score eligible candidate rows via ``mhctools 4.38+`` unified ``.predict()`` API.
+    """Score eligible rows using the mhctools PeptideResult API.
 
-    Returns a mapping ``peptide -> {score_column: value, ...}``.
+    Parameters
+    ----------
+    predictor_name : str
+        Registered tsarun predictor.
+    rows : sequence of mappings
+        Filtered candidates with peptide, context and optional wild-type sequence.
+    alleles : sequence of str
+        Supported alleles for this predictor.
+
+    Returns
+    -------
+    dict
+        Scores keyed by candidate peptide, including for wild-type comparisons.
     """
-    _configure_apple_silicon_torch_guard()
-    mhctools = importlib.import_module("mhctools")
-
     key = predictor_name.strip().lower()
     spec = PREDICTOR_CONSTRAINTS[key]
-    peptides = list(dict.fromkeys(str(r.get("peptide") or "").strip().upper() for r in rows if r.get("peptide")))
-    if not peptides:
+    by_peptide = {str(r["peptide"]).strip().upper(): r for r in rows if r.get("peptide")}
+    if not by_peptide:
         return {}
 
-    n_flanks = {str(r.get("peptide") or "").strip().upper(): str(r.get("n_flank") or "").strip().upper() for r in rows}
-    c_flanks = {str(r.get("peptide") or "").strip().upper(): str(r.get("c_flank") or "").strip().upper() for r in rows}
-    wt_peps = {str(r.get("peptide") or "").strip().upper(): str(r.get("wt_peptide") or "").strip().upper() for r in rows}
-
-    if key == "mhcflurry_noflank":
-        model = mhctools.MHCflurry(alleles=list(alleles))
-        preds = model.predict(peptides)
-        best: dict[str, dict[str, Any]] = {}
-        for p in preds:
-            pep = str(p.peptide).upper()
-            rank = _safe_float(getattr(p, "percentile_rank", math.nan))
-            cur = best.get(pep)
-            if cur is None or (_is_finite(rank) and rank < _safe_float(cur.get(spec.score_column), math.inf)):
-                best[pep] = {
-                    spec.score_column: rank,
-                    "mf_noflank_aff_nm": _safe_float(getattr(p, "affinity", math.nan)),
-                    "best_allele": str(getattr(p, "allele", "")),
-                }
-        return best
-
-    if key == "mhcflurry_flank":
-        model = mhctools.MHCflurry(alleles=list(alleles))
-        preds = model.predict(
-            peptides,
-            n_flanks=[n_flanks.get(p, "") for p in peptides],
-            c_flanks=[c_flanks.get(p, "") for p in peptides],
-        )
-        best = {}
-        for p in preds:
-            pep = str(p.peptide).upper()
-            rank = _safe_float(getattr(p, "percentile_rank", math.nan))
-            cur = best.get(pep)
-            if cur is None or (_is_finite(rank) and rank < _safe_float(cur.get(spec.score_column), math.inf)):
-                best[pep] = {
-                    spec.score_column: rank,
-                    "mf_flank_proc": _safe_float(getattr(p, "processing_score", math.nan)),
-                    "mf_flank_aff_nm": _safe_float(getattr(p, "affinity", math.nan)),
-                    "best_allele": str(getattr(p, "allele", "")),
-                }
-        return best
+    _configure_apple_silicon_torch_guard()
+    mhctools = importlib.import_module("mhctools")
+    peptides = list(by_peptide)
+    kwargs: dict[str, Any] = {}
+    if spec.requires_flanks:
+        for flank in ("n_flank", "c_flank"):
+            kwargs[f"{flank}s"] = [str(r.get(flank) or "").strip().upper() for r in by_peptide.values()]
+    inputs = peptides
+    if spec.requires_wt_peptide:
+        wt = [str(r.get("wt_peptide") or "").strip().upper() for r in by_peptide.values()]
+        if key == "neoaggbm":
+            kwargs["reference_peptides"] = wt
+        else:
+            inputs = wt
 
     if key == "pepsickle":
         model = mhctools.Pepsickle(human_only=True, scoring="cterm")
-        preds = model.predict(
-            peptides,
-            n_flanks=[n_flanks.get(p, "") for p in peptides],
-            c_flanks=[c_flanks.get(p, "") for p in peptides],
-        )
-        results: dict[str, dict[str, Any]] = {}
-        for p in preds:
-            pep = str(getattr(p, "peptide", "")).upper()
-            val = _safe_float(getattr(p, "value", getattr(p, "score", math.nan)))
-            if pep:
-                results[pep] = {spec.score_column: val}
-        return results
-
-    if key == "netcleave_i":
+    elif key == "netcleave_i":
         model = mhctools.NetCleave(mhc_class="I")
-        preds = model.predict(
-            peptides,
-            n_flanks=[n_flanks.get(p, "") for p in peptides],
-            c_flanks=[c_flanks.get(p, "") for p in peptides],
-        )
-        results = {}
-        for p in preds:
-            pep = str(getattr(p, "peptide", "")).upper()
-            val = _safe_float(getattr(p, "value", getattr(p, "score", math.nan)))
-            if pep:
-                results[pep] = {spec.score_column: val}
-        return results
-
-    if key in {"netmhcpan42_el", "netmhcpan42_ba"}:
-        mode = "elution_score" if key == "netmhcpan42_el" else "binding_affinity"
+    elif key in {"netmhcpan_el", "netmhcpan_ba", "netmhcpan_wt"}:
+        mode = "binding_affinity" if key == "netmhcpan_ba" else "elution_score"
         model = mhctools.NetMHCpan42(alleles=list(alleles), mode=mode)
-        preds = model.predict(peptides)
-        best = {}
-        for p in preds:
-            pep = str(p.peptide).upper()
-            val = (
-                _safe_float(getattr(p, "percentile_rank", math.nan))
-                if key == "netmhcpan42_el"
-                else _safe_float(getattr(p, "affinity", math.nan))
-            )
-            cur = best.get(pep)
-            if cur is None or (_is_finite(val) and val < _safe_float(cur.get(spec.score_column), math.inf)):
-                best[pep] = {spec.score_column: val}
-        return best
-
-    if key == "mhcflurry_wt":
-        wt_list = list(dict.fromkeys(wt_peps[p] for p in peptides if wt_peps.get(p)))
-        model = mhctools.MHCflurry(alleles=list(alleles))
-        preds = model.predict(wt_list)
-        wt_best: dict[str, float] = {}
-        for p in preds:
-            wp = str(p.peptide).upper()
-            aff = _safe_float(getattr(p, "affinity", math.nan))
-            if _is_finite(aff) and aff < wt_best.get(wp, math.inf):
-                wt_best[wp] = aff
-        return {
-            pep: {spec.score_column: wt_best.get(wt_peps.get(pep, ""), math.nan)}
-            for pep in peptides
+    else:
+        names = {
+            "mhcflurry": "MHCflurry",
+            "mhcflurry_no_flank": "MHCflurry",
+            "mhcflurry_wt": "MHCflurry",
+            "mhcflurry_proc": "MHCflurry_Processing",
+            "mixmhcpred": "MixMHCpred",
+            "netmhcpan41": "NetMHCpan41",
+            "netmhc4": "NetMHC4",
+            "netmhcstabpan": "NetMHCstabpan",
+            "mhcprime": "MHCPrime",
+            "deeptap": "DeepTAP",
+            "bigmhc_el": "BigMHC_EL",
+            "bigmhc_im": "BigMHC_IM",
+            "caphla_el": "CapHLA_EL",
+            "caphla_ba": "CapHLA_BA",
+            "calis": "Calis",
+            "deepimmuno": "DeepImmuno",
+            "weirdo": "WEIRDO",
+            "cavaco_halflife": "CavacoHalfLife",
+            "iedb_foreignness": "IEDBForeignness",
+            "neoaggbm": "NeoAgGBM",
         }
+        if key not in names:
+            raise ValueError(f"No standalone mhctools predictor for {key!r}")
+        predictor_cls = getattr(mhctools, names[key])
+        model = predictor_cls(alleles=list(alleles)) if spec.requires_allele else predictor_cls()
 
-    # Generic fallback for remaining mhctools classes
-    cls_map = {
-        "mixmhcpred": "MixMHCpred",
-        "netmhcpan41": "NetMHCpan41",
-        "netmhc4": "NetMHC4",
-        "netmhcstabpan": "NetMHCstabpan",
-        "mhcprime": "MHCPrime",
-        "deeptap": "DeepTAP",
-        "bigmhc_el": "BigMHC_EL",
-        "bigmhc_im": "BigMHC_IM",
-        "caphla_el": "CapHLA_EL",
-        "caphla_ba": "CapHLA_BA",
-        "calis": "Calis",
-        "deepimmuno": "DeepImmuno",
-        "weirdo": "WEIRDO",
-        "cavaco_halflife": "CavacoHalfLife",
-        "iedb_foreignness": "IEDBForeignness",
-        "neoaggbm": "NeoAgGBM",
-    }
-    cls_name = cls_map.get(key)
-    if not cls_name or not hasattr(mhctools, cls_name):
-        raise RuntimeError(f"mhctools does not expose predictor class for {predictor_name!r}")
-    predictor_cls = getattr(mhctools, cls_name)
-    model = predictor_cls(alleles=list(alleles)) if spec.requires_allele else predictor_cls()
-    preds = model.predict(peptides)
-    best = {}
-    for p in preds:
-        pep = str(p.peptide).upper()
-        val = _safe_float(
-            getattr(p, "percentile_rank", None)
-            if not spec.higher_is_better
-            else getattr(p, "value", getattr(p, "score", math.nan))
-        )
-        cur = best.get(pep)
-        if cur is None:
-            best[pep] = {spec.score_column: val}
-        elif _is_finite(val):
-            cur_v = _safe_float(cur.get(spec.score_column))
-            better = (val > cur_v) if spec.higher_is_better else (val < cur_v)
-            if not _is_finite(cur_v) or better:
-                best[pep] = {spec.score_column: val}
-    return best
+    results = {}
+    # Empty NetCleave results carry no peptide ID. Match them by position only.
+    for peptide, requested, result in zip(peptides, inputs, model.predict(inputs, **kwargs), strict=True):
+        if result.peptide and result.peptide.upper() != requested:
+            raise ValueError(f"{key} returned {result.peptide!r} for {requested!r}")
+        results[peptide] = predictor_scores(key, result)
+    return results
 
 
 ScorerCallable = Callable[[str, Sequence[Mapping[str, Any]], Sequence[str]], Mapping[str, Mapping[str, Any]]]
@@ -617,7 +616,7 @@ ScorerCallable = Callable[[str, Sequence[Mapping[str, Any]], Sequence[str]], Map
 class CheckpointedPredictorRunner:
     """Two-tier per-predictor checkpointed scoring engine with clean resume semantics.
 
-    Each predictor writes an independent TSV checkpoint under ``cache_dir/<predictor>.tsv``.
+    Each predictor writes an independent TSV checkpoint under ``cache_dir/v2/<predictor>.tsv``.
     Interrupting a sweep never discards completed predictors: re-running immediately reloads
     existing checkpoints and only executes remaining predictors.
     """
@@ -636,7 +635,8 @@ class CheckpointedPredictorRunner:
 
     def checkpoint_path(self, predictor_name: str) -> Path:
         safe = predictor_name.strip().lower().replace("/", "_")
-        return self.cache_dir / f"{safe}.tsv"
+        # Pre-0.7 checkpoints used different columns and lost nested mhctools scores.
+        return self.cache_dir / "v2" / f"{safe}.tsv"
 
     def run_predictor(
         self,
@@ -733,7 +733,7 @@ class CheckpointedPredictorRunner:
         def _best_tier_a_pct(rec: Mapping[str, Any]) -> float:
             vals = [
                 _safe_float(rec.get(col))
-                for col in ("mf_flank_pres_pct", "mf_noflank_pres_pct", "nmp42_el_pct", "mixmhcpred_pct")
+                for col in ("mhcflurry_pres_pr", "mhcflurry_pres_pr_no_flank", "netmhcpan_el_pr", "mixmhcpred_pr")
             ]
             finite = [v for v in vals if _is_finite(v)]
             return min(finite) if finite else math.inf
@@ -792,13 +792,13 @@ def score_and_prioritize_candidates(
     rows : Sequence[Mapping[str, Any]]
         Annotated candidate peptide records.
     preset : str, optional
-        One of ``practical_100pct``, ``gated_multi_el_rna``, or ``custom``.
+        One of ``practical_100pct``, ``rna_filtered_multi_el``, or ``custom``.
     rna_gate : str, optional
         Named RNA gate from :data:`tsarun.rna.RNA_FILTER_PRESETS`.
     min_alt_tpm : float, optional
         Minimum ``alt_tpm`` threshold for ``patient_alt_tpm_025`` (default ``0.25``).
     min_gene_tpm : float, optional
-        Optional additional ``gene_tpm`` floor (default ``0.0``).
+        Optional additional ``tpm`` floor (default ``0.0``).
     oncoref_quantile : str, optional
         OncoRef quantile for DNA-only fallback (default ``p80``).
     oncoref_min_tpm : float, optional
@@ -830,8 +830,13 @@ def score_and_prioritize_candidates(
 
     # Compute log1p RNA helper features for z-score composite
     for rec in out:
+        obsolete = {"mf_flank_pres_pct", "mf_noflank_pres_pct", "nmp42_el_pct", "nmp42_ba_nm"}.intersection(rec)
+        if obsolete:
+            raise ValueError(f"Regenerate 0.6 predictor columns {sorted(obsolete)} before prioritizing")
+        if not rec.get("best_allele"):
+            rec["best_allele"] = rec.get("mhcflurry_best_allele") or rec.get("mhcflurry_best_allele_no_flank") or ""
         at = _safe_float(rec.get("alt_tpm"))
-        gt = _safe_float(rec.get("gene_tpm"))
+        gt = _safe_float(rec.get("tpm"))
         oq = _safe_float(rec.get(f"oncoref_{oncoref_quantile.lower()}"))
         rec["_log_alt_tpm"] = math.log1p(max(0.0, at)) if _is_finite(at) else math.nan
         rec["_log_gene_tpm"] = math.log1p(max(0.0, gt)) if _is_finite(gt) else math.nan
@@ -839,18 +844,18 @@ def score_and_prioritize_candidates(
 
     # Presentation-only weighted z-score components (never includes immunogenicity/DAI)
     pres_components: list[tuple[str, bool, float]] = [
-        ("mf_flank_pres_pct", False, 1.5),
-        ("mf_noflank_pres_pct", False, 1.0),
-        ("nmp42_el_pct", False, 1.2),
-        ("mixmhcpred_pct", False, 0.7),
-        ("bigmhc_el_score", True, 0.9),
-        ("caphla_el_score", True, 1.0),
+        ("mhcflurry_pres_pr", False, 1.5),
+        ("mhcflurry_pres_pr_no_flank", False, 1.0),
+        ("netmhcpan_el_pr", False, 1.2),
+        ("mixmhcpred_pr", False, 0.7),
+        ("bigmhc_el", True, 0.9),
+        ("caphla_el", True, 1.0),
         ("mhcprime_score", True, 0.8),
-        ("netmhcstabpan_thalf", True, 0.7),
-        ("mf_flank_proc", True, 0.8),
+        ("netmhcstabpan_hl", True, 0.7),
+        ("mhcflurry_proc", True, 0.8),
         ("pepsickle_human_cterm", True, 0.4),
-        ("netcleave_i_score", True, 0.5),
-        ("deeptap_score", True, 0.4),
+        ("netcleave_i", True, 0.5),
+        ("deeptap", True, 0.4),
         ("_log_alt_tpm", True, 1.4),
         ("_log_gene_tpm", True, 0.6),
         ("_log_oncoref", True, 0.4),
@@ -864,7 +869,7 @@ def score_and_prioritize_candidates(
     immuno_cols: list[tuple[list[float], float]] = []
     if include_immunogenicity_tier:
         for col, hib in (
-            ("bigmhc_im_score", True),
+            ("bigmhc_im", True),
             ("calis_score", True),
             ("weirdo_score", True),
             ("iedb_foreignness_score", True),
@@ -888,26 +893,26 @@ def score_and_prioritize_candidates(
             oncoref_min_tpm=oncoref_min_tpm,
         )
         if pass_rna and min_gene_tpm > 0 and rna_gate != "patient_gene_tpm_5":
-            gt = _safe_float(rec.get("gene_tpm"))
+            gt = _safe_float(rec.get("tpm"))
             if _is_finite(gt) and gt < min_gene_tpm:
                 pass_rna = False
 
-        mf_flk = _safe_float(rec.get("mf_flank_pres_pct"))
-        if not _is_finite(mf_flk):
-            mf_flk = _safe_float(rec.get("mf_noflank_pres_pct"))
-        nmp_el = _safe_float(rec.get("nmp42_el_pct"))
+        mhcflurry_rank = _safe_float(rec.get("mhcflurry_pres_pr"))
+        if not _is_finite(mhcflurry_rank):
+            mhcflurry_rank = _safe_float(rec.get("mhcflurry_pres_pr_no_flank"))
+        netmhcpan_rank = _safe_float(rec.get("netmhcpan_el_pr"))
         pep_clv = _safe_float(rec.get("pepsickle_human_cterm"))
-        nc_clv = _safe_float(rec.get("netcleave_i_score"))
+        nc_clv = _safe_float(rec.get("netcleave_i"))
 
-        pass_mf = (not _is_finite(mf_flk)) or (mf_flk <= 0.5)
-        pass_nmp = (not _is_finite(nmp_el)) or (nmp_el <= 2.5)
+        pass_mhcflurry = (not _is_finite(mhcflurry_rank)) or (mhcflurry_rank <= 0.5)
+        pass_netmhcpan = (not _is_finite(netmhcpan_rank)) or (netmhcpan_rank <= 2.5)
         pass_clv = _passes_cleavage_neutral(pep_clv, 0.015) and _passes_cleavage_neutral(nc_clv, 0.05)
-        pass_practical = bool(pass_rna and pass_mf and pass_nmp and pass_clv)
+        pass_practical = bool(pass_rna and pass_mhcflurry and pass_netmhcpan and pass_clv)
 
         comp = sum(zs[idx] * w for zs, w in z_cols) / total_w
         if eff_preset == "practical_100pct":
             score = (10.0 + comp) if pass_practical else comp
-        elif eff_preset == "gated_multi_el_rna":
+        elif eff_preset == "rna_filtered_multi_el":
             score = (5.0 + comp) if pass_rna else (comp - 5.0)
         else:
             score = comp
@@ -946,7 +951,7 @@ def build_prioritization_sweep_reports(
     Emits:
     - ``part1_sequence_identification.tsv``: per-run/pipeline sequence recovery & burden.
     - ``part2_threshold_matrix.tsv``: candidate counts & MS recall across standard threshold × RNA rules.
-    - ``part2_threshold_sensitivity.tsv``: sensitivity/precision sweep across ``MHCflurry`` & ``alt_TPM`` cutoffs.
+    - ``part2_threshold_sensitivity.tsv``: sensitivity/precision sweep across ``MHCflurry`` & ``alt_tpm`` cutoffs.
     - ``part2_100pct_sensitivity.tsv``: exact 100%-sensitivity bottleneck thresholds (when ``ms_truth_peptides`` supplied).
     """
     truth = {p.strip().upper() for p in (ms_truth_peptides or ()) if p.strip()}
@@ -988,11 +993,11 @@ def build_prioritization_sweep_reports(
     rules: list[tuple[str, Callable[[Mapping[str, Any]], bool]]] = [
         ("unfiltered", lambda _r: True),
         ("alt_tpm>=0.25", lambda r: evaluate_rna_gate(r, "patient_alt_tpm_025")),
-        ("any_alt_reads>1", lambda r: evaluate_rna_gate(r, "patient_any_alt_gt1")),
+        ("n_alt_reads>1", lambda r: evaluate_rna_gate(r, "patient_n_alt_reads_gt1")),
         ("oncoref_p80>=2.0", lambda r: evaluate_rna_gate(r, "oncoref_p80_2")),
-        ("mf_flank<=0.5%", lambda r: _safe_float(r.get("mf_flank_pres_pct"), math.inf) <= 0.5),
-        ("nmp42_el<=2.0%", lambda r: _safe_float(r.get("nmp42_el_pct"), math.inf) <= 2.0),
-        ("nmp42_ba<=500nM", lambda r: _safe_float(r.get("nmp42_ba_nm"), math.inf) <= 500.0),
+        ("mhcflurry_pres_pr<=0.5%", lambda r: _safe_float(r.get("mhcflurry_pres_pr"), math.inf) <= 0.5),
+        ("netmhcpan_el_pr<=2.0%", lambda r: _safe_float(r.get("netmhcpan_el_pr"), math.inf) <= 2.0),
+        ("netmhcpan_ba<=500nM", lambda r: _safe_float(r.get("netmhcpan_ba"), math.inf) <= 500.0),
         (
             "practical_100pct",
             lambda r: bool(r.get("pass_practical_100pct")),
@@ -1015,21 +1020,21 @@ def build_prioritization_sweep_reports(
             }
         )
 
-    # Sensitivity curve over alt_tpm & mf_flank_pres_pct cutoffs
+    # Sensitivity curve over alt_tpm & mhcflurry_pres_pr cutoffs
     sens_rows: list[dict[str, Any]] = []
-    for mf_cut in (0.25, 0.5, 1.0, 2.0, 3.0):
+    for mhcflurry_cutoff in (0.25, 0.5, 1.0, 2.0, 3.0):
         for rna_cut in (0.0, 0.25, 0.5, 1.0):
             kept = [
                 r
                 for r in rows
-                if _safe_float(r.get("mf_flank_pres_pct"), math.inf) <= mf_cut
+                if _safe_float(r.get("mhcflurry_pres_pr"), math.inf) <= mhcflurry_cutoff
                 and (rna_cut == 0.0 or _safe_float(r.get("alt_tpm"), -1.0) >= rna_cut)
             ]
             kept_peps = {str(r.get("peptide") or "").strip().upper() for r in kept}
             hits = len(kept_peps & truth) if truth else 0
             sens_rows.append(
                 {
-                    "mf_flank_max_pct": mf_cut,
+                    "mhcflurry_pres_pr_max": mhcflurry_cutoff,
                     "min_alt_tpm": rna_cut,
                     "n_candidates": len(kept),
                     "n_ms_hits": hits if truth else "",
@@ -1042,10 +1047,10 @@ def build_prioritization_sweep_reports(
     if truth:
         truth_rows = [r for r in rows if str(r.get("peptide") or "").strip().upper() in truth]
         for col, hib in (
-            ("mf_flank_pres_pct", False),
-            ("mf_noflank_pres_pct", False),
-            ("nmp42_el_pct", False),
-            ("nmp42_ba_nm", False),
+            ("mhcflurry_pres_pr", False),
+            ("mhcflurry_pres_pr_no_flank", False),
+            ("netmhcpan_el_pr", False),
+            ("netmhcpan_ba", False),
             ("alt_tpm", True),
             ("oncoref_p80", True),
         ):

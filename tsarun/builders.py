@@ -1,7 +1,7 @@
 """Command and samplesheet/config builders for every cataloged upstream pipeline.
 
 Verified against live installations of ``isovar 2.23+``, ``topiary 6.28+``,
-``vaxrank 3.142+``, and ``tsamerge 0.6.14+``, and incorporating hardened production
+``vaxrank 3.142+``, and ``tsamerge 0.6.17+``, and incorporating hardened production
 settings for ``nextNEOpi v1.5.0``, ``ScanNeo2``, ``nf-core/epitopeprediction v3.1.1``,
 ``nf-core/oncoanalyser v3.0.1``, ``LENS``/``RAFT``, ``Magnetar``, and ``Nexus``.
 """
@@ -2575,6 +2575,8 @@ def build_tsamerge_command(
         "--wt-action",
         exp.tsamerge_wt_action,
         "--extract-peptides",
+        "--flank-length",
+        str(exp.tsamerge_flank_length),
         "--min-peptide-length",
         "8",
         "--max-peptide-length",
@@ -2593,8 +2595,8 @@ def build_tsamerge_command(
         cmd.extend(["--alleles", *case.hla_alleles])
         if exp.tsamerge_score_mhcflurry:
             cmd.append("--score-mhcflurry")
-            if exp.tsamerge_flank_length > 0:
-                cmd.append("--mhcflurry-use-flanks")
+            if exp.tsamerge_flank_length == 0:
+                cmd.append("--mhcflurry-no-flanks")
         if exp.tsamerge_score_netmhcpan:
             cmd.append("--score-netmhcpan")
             if case.netmhcpan_bin:
@@ -2756,12 +2758,18 @@ def build_rna_harmonize_command(
     if proteins_tsv:
         cmd.extend(["--proteins", proteins_tsv])
     if prioritization is not None:
-        if prioritization.gene_tpm_tsv:
-            cmd.extend(["--gene-tpm", prioritization.gene_tpm_tsv])
-        if prioritization.oncoref_tsv:
-            cmd.extend(["--oncoref-tsv", prioritization.oncoref_tsv])
-        if prioritization.flagstat_file:
-            cmd.extend(["--flagstat", prioritization.flagstat_file])
+        flags = {
+            "gene_tpm_tsv": "--gene-tpm",
+            "oncoref_tsv": "--oncoref-tsv",
+            "flagstat_file": "--flagstat",
+            "peptide_transcripts_tsv": "--peptide-transcripts",
+            "transcript_tpm_tsv": "--transcript-tpm",
+            "transcript_translation_tsv": "--transcript-translation",
+        }
+        for key, path in prioritization.rna_input_files().items():
+            cmd.extend([flags[key], path])
+        if prioritization.translation_units:
+            cmd.extend(["--translation-units", prioritization.translation_units])
     return BuiltCommand(
         command=tuple(cmd),
         shell_lines=(f"mkdir -p {shlex.quote(str(rna_out))}", shlex.join(cmd)),

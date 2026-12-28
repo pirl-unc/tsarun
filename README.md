@@ -47,9 +47,25 @@ flowchart LR
    - Wraps cross-stage handoffs with auditable GCS (`gs://`) input localization (including `.bai`/`.crai`/`.tbi`/`.fai` index sidecars) and curated output publication to `results_bucket`.
 6. **Decoupled Prioritization Sweeps, Harmonized RNA/OncoRef Gating & Greedy Panel Selection:**
    - Supports `benchmark.mode: decoupled` in `ExperimentSpec` (preserving unfiltered candidate unions with 15-aa protein flanks without baking RNA filters into upstream `tsamerge_runs.json`).
-   - `tsarun rna-harmonize`: calibrates empirical `median(locus_depth / gene_TPM)` across PCR-deduplicated libraries, computes multi-platform `alt_TPM` (rescuing subclonal and long-read/Exacto/fusion targets), attaches `oncoref` cohort quantiles (`p50`/`p60`/`p80`/`p90`), and extends `n_flank`/`c_flank` to 15 aa.
+   - `tsarun rna-harmonize`: calibrates empirical `median(locus_depth / tpm)` across PCR-deduplicated libraries, computes multi-platform `alt_tpm` (rescuing subclonal and long-read/Exacto/fusion targets), attaches `oncoref` cohort quantiles (`p50`/`p60`/`p80`/`p90`), and extends `n_flank`/`c_flank` to 15 aa.
    - `tsarun prioritize`: two-tier per-predictor checkpointed `mhctools` scoring with empirical length/allele guards, flank-safe cleavage handling (`len(c_flank) < 3` → `NaN`/neutral), strict separation of physical HLA-I presentation from opt-in Stage-2 immunogenicity, and Part 1/Part 2 sweep reports.
    - `tsarun select`: deterministic fixed-budget panel selection across `global_topk`, `mut_cap`, `allele_round_robin`, `class_stratified`, and `submodular_coverage` (default) with diversity scorecards.
+
+## Upgrading to 0.7
+
+Use Python 3.11 or later and [tsamerge](https://github.com/pirl-unc/tsamerge) 0.6.17 or later. Regenerate harmonized and prioritized tables before resuming a 0.6 workflow. New predictor checkpoints live under `predictor_cache/v2/`. Older files remain untouched.
+
+| 0.6 input or output | 0.7 equivalent |
+| --- | --- |
+| `mhcflurry_flank`, `mhcflurry_noflank` | `mhcflurry` (15 residues per side by default), `mhcflurry_no_flank` (opt-in) |
+| `mf_flank_pres_pct`, `mf_noflank_pres_pct` | `mhcflurry_pres_pr`, `mhcflurry_pres_pr_no_flank` |
+| `netmhcpan42_el`, `netmhcpan42_ba`, `netmhcpan42_wt` | `netmhcpan_el`, `netmhcpan_ba`, `netmhcpan_wt` |
+| `nmp42_el_pct`, `nmp42_ba_nm` | `netmhcpan_el_pr`, `netmhcpan_ba` (nM) |
+| `gene_tpm`, `any_alt_reads` | `tpm`, `n_alt_reads` (integer count) |
+| `ilmn_alt_reads`, `lr_alt_reads`, `ilmn_tot_reads` | `n_ilmn_alt_reads`, `n_lr_alt_reads`, `n_tot_reads` |
+| `patient_any_alt_gt1`, `gated_multi_el_rna` | `patient_n_alt_reads_gt1`, `rna_filtered_multi_el` |
+
+For optional transcript-based expression estimates, see the [technical report](docs/technical-report.md). Ordinary planning and RNA harmonization do not require Topiary.
 
 ## Quickstart
 
@@ -115,7 +131,9 @@ tsarun plan \
 tsarun rna-harmonize --candidates clean_peptides.tsv --proteins clean_proteins.tsv --cancer-type SKCM -o ./out_rna
 tsarun prioritize --candidates ./out_rna/COLO829_rna_harmonized.tsv --alleles HLA-A*01:01,HLA-B*08:01 --preset practical_100pct -o ./out_prio
 tsarun select --candidates ./out_prio/COLO829_prioritized.tsv --strategy submodular_coverage --budgets 20,50,100 -o ./out_panels
-``` for the complete catalog table and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
+```
+
+See the [pipeline catalog](docs/pipeline_catalog.md) and [tsamerge/docs/provenance_and_orchestration.md](https://github.com/pirl-unc/tsamerge/blob/main/docs/provenance_and_orchestration.md) for the 4-stage provenance architecture.
 
 ## Development
 
