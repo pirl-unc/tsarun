@@ -65,6 +65,7 @@ Before considering any task complete:
   - Keep emitted `runs.json` / `runs.tsv` manifests 100% schema-compatible with `tsamerge.adapters.load_runs_manifest` and `tsamerge.runs.SourceRun`.
   - Default execution mode must be safe/non-destructive (`script` / dry-run bundle emission) unless the user explicitly asks to execute locally (`--backend local`) or dispatch remote compute (`--backend runplz`).
 - Keep `pyproject.toml` `version` and `tsarun/__init__.py` `__version__` synchronized on every PR.
+- **Unified GCS experiment bucket**: GCP site profiles (`examples/sites/gcp_lccc.yaml`, `examples/sites/gcp.yaml`) publish curated outputs into `gs://tsamerge-experiments-us-east1/<YYYY-MM-DD-HHhMMmSSs-sample-experiment>/` (keeping transient Nextflow/Cromwell/Magnetar scratch in `work_bucket`), write `EXPERIMENT.yaml`, and invoke `tsamerge experiments reindex` on completion.
 
 ### Predictor and expression columns
 

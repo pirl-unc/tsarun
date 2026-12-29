@@ -219,9 +219,10 @@ def test_generated_runplz_app_typed_errors_gcs_resume_and_partial_merge(tmp_path
     )
 
     # Pre-seed GCS _SUCCESS.json + output for step_cached so controller skips spawning it
-    cached_remote = "gs://res-b/COLO829/dur/steps/s1_cached/out.tsv"
-    cached_marker = gcs_root / "res-b/COLO829/dur/steps/s1_cached/_SUCCESS.json"
-    cached_file = gcs_root / "res-b/COLO829/dur/steps/s1_cached/out.tsv"
+    exp_folder = "2026-12-29-18h00m00s-colo829-dur"
+    cached_remote = f"gs://res-b/{exp_folder}/steps/s1_cached/out.tsv"
+    cached_marker = gcs_root / f"res-b/{exp_folder}/steps/s1_cached/_SUCCESS.json"
+    cached_file = gcs_root / f"res-b/{exp_folder}/steps/s1_cached/out.tsv"
     cached_file.parent.mkdir(parents=True, exist_ok=True)
     cached_file.write_text("ok\n", encoding="utf-8")
     cached_marker.write_text(
@@ -308,6 +309,7 @@ def test_generated_runplz_app_typed_errors_gcs_resume_and_partial_merge(tmp_path
         tsa_runs=(),
         skipped=(),
         tsamerge_step_id="s4_tsamerge",
+        experiment_folder=exp_folder,
     )
     sched = build_compute_schedule(plan, target="gcp-c3-standard-16", max_parallel=4)
     receipts_path = tmp_path / "cloud_step_receipts.json"

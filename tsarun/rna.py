@@ -793,12 +793,13 @@ def annotate_protein_synthesis(
     if not estimates.index.is_unique:
         raise ValueError("Topiary returned multiple estimates for the same peptide")
     by_peptide = estimates.to_dict(orient="index")
-    annotated = []
+    annotated: list[dict[str, Any]] = []
     for row in candidates:
         peptide = str(row["peptide"]).strip()
         if peptide not in by_peptide:
             raise ValueError(f"No transcript mapping for candidate peptide {peptide!r}")
-        annotated.append({**row, **by_peptide[peptide], "translation_units": translation_units})
+        est_row = {str(k): v for k, v in by_peptide[peptide].items()}
+        annotated.append({**dict(row), **est_row, "translation_units": translation_units})
     return annotated
 
 

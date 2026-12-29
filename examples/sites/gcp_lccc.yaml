@@ -20,7 +20,7 @@ no_address: true
 iap_tunnel: true
 scopes: storage-rw
 work_bucket: gs://igi-sbx-984037-workflows/tsarun
-results_bucket: gs://igi-sbx-984037-results/tsarun
+results_bucket: gs://tsamerge-experiments-us-east1
 spot: true
 spot_fallback_to_on_demand: true
 machine_type: n2-standard-16
