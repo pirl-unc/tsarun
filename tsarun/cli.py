@@ -183,7 +183,13 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     site = _load_site_from_args(args)
     case = _load_case_from_args(args)
     experiment = _experiment_from_args(args, site=site)
-    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir), site=site)
+    plan = plan_experiment(
+        case,
+        experiment,
+        out_dir=Path(args.output_dir),
+        site=site,
+        experiment_folder=getattr(args, "experiment_folder", ""),
+    )
     pf = run_preflight(plan, case, backend=args.backend, site=site)
     if args.json:
         print(json.dumps(pf.to_dict(), indent=2))
@@ -201,7 +207,13 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     site = _load_site_from_args(args)
     case = _load_case_from_args(args)
     experiment = _experiment_from_args(args, site=site)
-    plan = plan_experiment(case, experiment, out_dir=Path(args.output_dir), site=site)
+    plan = plan_experiment(
+        case,
+        experiment,
+        out_dir=Path(args.output_dir),
+        site=site,
+        experiment_folder=getattr(args, "experiment_folder", ""),
+    )
     target = args.target or (site.effective_compute_target() if site is not None else experiment.compute_target)
     max_p = (
         args.max_parallel
@@ -226,7 +238,13 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
     case = _load_case_from_args(args)
     experiment = _experiment_from_args(args, site=site)
     out_dir = Path(args.output_dir)
-    plan = plan_experiment(case, experiment, out_dir=out_dir, site=site)
+    plan = plan_experiment(
+        case,
+        experiment,
+        out_dir=out_dir,
+        site=site,
+        experiment_folder=getattr(args, "experiment_folder", ""),
+    )
 
     target = getattr(args, "target", None) or (
         site.effective_compute_target() if site is not None else experiment.compute_target
@@ -293,6 +311,8 @@ def _cmd_plan_or_run(args: argparse.Namespace, *, execute: bool) -> int:
         print(json.dumps({"plan": plan.to_dict(), "execution": summary.to_dict()}, indent=2))
     else:
         print(f"Sample:        {plan.sample_id} ({plan.experiment_name})")
+        if plan.experiment_folder:
+            print(f"Folder:        {plan.experiment_folder}")
         if site is not None:
             print(f"Site Profile:  {site.name} ({site.provider})")
         print(f"Backend:       {summary.backend} (ok={summary.ok})")
@@ -559,6 +579,11 @@ def _add_plan_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("-o", "--output-dir", default="./tsarun_out", help="Output bundle directory")
     p.add_argument("--name", default="", help="Experiment name when using inline flags")
+    p.add_argument(
+        "--experiment-folder",
+        default="",
+        help="Optional explicit UTC folder name (YYYY-MM-DD-HHhMMmSSs-<slug>) to pin or resume GCS outputs",
+    )
     p.add_argument("--timepoints", action="append", help="Timepoint group (repeatable, e.g. T0, T1, T0+T1)")
     p.add_argument("--sequencing", action="append", help="Sequencing group (repeatable, e.g. ILMN, PacBio, ILMN+PacBio)")
     p.add_argument("--genomics", action="append", help="Stage-1 genomics pipeline ID (repeatable)")

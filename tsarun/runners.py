@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import logging
 import shlex
 import shutil
 import subprocess
@@ -21,7 +22,16 @@ from .preflight import PreflightReport, run_preflight
 from .report import RunReport, build_run_report, write_run_report
 from .schedule import ComputeSchedule, build_compute_schedule, format_short_schedule_banner
 from .schema import PatientCase
-from .site import VALID_RUNPLZ_TARGETS, SiteConfig
+from .site import (
+    VALID_RUNPLZ_TARGETS,
+    SiteConfig,
+    format_experiment_folder,
+    publish_experiment_metadata,
+    reindex_experiments_bucket,
+    run_gcloud_storage,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -77,6 +87,8 @@ class ExecutionSummary:
     report_json: str = ""
     report_html: str = ""
     site_json: str = ""
+    experiment_folder: str = ""
+    experiment_yaml: str = ""
     receipts: tuple[StepReceipt, ...] = field(default_factory=tuple)
 
     @property
@@ -106,6 +118,10 @@ class ExecutionSummary:
         }
         if self.site_json:
             out["site_json"] = self.site_json
+        if self.experiment_folder:
+            out["experiment_folder"] = self.experiment_folder
+        if self.experiment_yaml:
+            out["experiment_yaml"] = self.experiment_yaml
         return out
 
 
@@ -330,6 +346,8 @@ def run_cloud_dag(
     max_parallel: int = 4,
     tsamerge_step_id: str = "",
     receipts_path: str = "",
+    experiment_metadata: Mapping[str, str] | None = None,
+    reindex_on_complete: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Execute a generated ``runplz`` DAG via :func:`run_dag_steps` with GCS resume and live receipts."""
     if not step_order:
@@ -401,6 +419,23 @@ def run_cloud_dag(
             tsamerge_step_id=tsamerge_step_id,
             poll_interval_s=0.5,
         )
+
+    if experiment_metadata:
+        results_bucket = str(experiment_metadata.get("results_bucket") or "").strip().rstrip("/")
+        exp_folder = str(experiment_metadata.get("folder") or "").strip().strip("/")
+        exp_yaml_path = str(experiment_metadata.get("experiment_yaml") or "").strip()
+        region = str(experiment_metadata.get("region") or "US-EAST1").strip().upper()
+        if results_bucket and exp_folder:
+            if exp_yaml_path and Path(exp_yaml_path).is_file():
+                try:
+                    run_gcloud_storage(["cp", exp_yaml_path, f"{results_bucket}/{exp_folder}/EXPERIMENT.yaml"])
+                except RuntimeError as exc:
+                    logger.warning("Failed to upload EXPERIMENT.yaml to %s/%s/: %s", results_bucket, exp_folder, exc)
+            if reindex_on_complete:
+                try:
+                    reindex_experiments_bucket(results_bucket, region=region)
+                except RuntimeError as exc:
+                    logger.warning("Failed to reindex experiments bucket %s: %s", results_bucket, exc)
 
     if failed:
         raise RuntimeError(f"tsarun cloud DAG finished with {len(failed)} failed/blocked step(s): {sorted(failed)}")
@@ -478,10 +513,16 @@ def render_runplz_app(
     default_worker_image = site.effective_runner_image() if site is not None else "ubuntu:22.04"
     max_retries = 2 if (site is not None and site.spot) else 1
 
+    exp_folder = plan.experiment_folder or format_experiment_folder(plan.sample_id, plan.experiment_name)
     step_meta: dict[str, dict[str, object]] = {}
     for step in topo:
         marker_uri = (
-            site.step_success_marker_uri(plan.sample_id, plan.experiment_name, step.step_id)
+            site.step_success_marker_uri(
+                plan.sample_id,
+                plan.experiment_name,
+                step.step_id,
+                experiment_folder=exp_folder,
+            )
             if (site is not None and step.remote_outputs)
             else ""
         )
@@ -538,11 +579,24 @@ def render_runplz_app(
         f"{s.step_id!r}: {'controller_step_' if s.execution_scope == 'controller' else 'step_'}{s.step_id}"
         for s in topo
     )
+    exp_meta_payload: dict[str, str] = {}
+    if site is not None and site.results_bucket:
+        exp_yaml_local = str(Path(receipts_path).parent / "EXPERIMENT.yaml") if receipts_path else ""
+        exp_meta_payload = {
+            "folder": exp_folder,
+            "sample_id": plan.sample_id,
+            "experiment_name": plan.experiment_name,
+            "results_bucket": site.results_bucket,
+            "region": (site.region or "US-EAST1").upper(),
+            "experiment_yaml": exp_yaml_local,
+        }
+
     lines.extend(
         [
             f"STEP_ORDER = {[s.step_id for s in topo]!r}",
             f"STEP_META = {step_meta!r}",
             f"STEP_FUNCS = {{{fn_registry_entries}}}",
+            f"EXPERIMENT_METADATA = {exp_meta_payload!r}",
             "",
             "",
             "@app.local_entrypoint()",
@@ -559,6 +613,7 @@ def render_runplz_app(
             f"        max_parallel={eff_max_p},",
             f"        tsamerge_step_id={plan.tsamerge_step_id!r},",
             f"        receipts_path={receipts_path!r},",
+            "        experiment_metadata=EXPERIMENT_METADATA or None,",
             "    )",
             "",
         ]
@@ -668,9 +723,11 @@ def write_script_bundle(
     cp_json.write_text(json.dumps(schedule.to_dict(), indent=2) + "\n", encoding="utf-8")
     cp_md.write_text(schedule.to_markdown(), encoding="utf-8")
 
+    exp_folder = plan.experiment_folder or format_experiment_folder(plan.sample_id, plan.experiment_name)
     dag_lines = [
         f"# tsarun Execution Plan — {plan.sample_id} ({plan.experiment_name})",
         "",
+        f"- **Experiment Folder:** `{exp_folder}`",
         f"- **Steps:** {len(plan.steps)} ({len(schedule.waves)} waves, est. wall-clock `{schedule.scheduled_wall_clock_s:.0f}s`)",
         f"- **Materialized TSA Runs (for `tsamerge`):** {len(plan.tsa_runs)}",
         f"- **Skipped / Pruned Combinations:** {len(plan.skipped)}",
@@ -756,6 +813,21 @@ def write_script_bundle(
     monitor = RunMonitor(plan, schedule, target_dir, quiet=True)
     monitor.write_initial_planned()
 
+    from . import __version__ as tsarun_ver
+
+    exp_yaml_path, _, _ = publish_experiment_metadata(
+        target_dir,
+        folder=exp_folder,
+        sample_id=plan.sample_id,
+        experiment_name=plan.experiment_name,
+        site=site,
+        backend=f"runplz:{runplz_target}" if runplz_target else "script",
+        command="tsarun plan",
+        tsarun_version=tsarun_ver,
+        upload=False,
+        reindex=False,
+    )
+
     return ExecutionSummary(
         backend="script",
         out_dir=str(target_dir),
@@ -771,6 +843,8 @@ def write_script_bundle(
         dashboard_html=str(monitor.dashboard_path),
         status_json=str(monitor.status_path),
         site_json=site_json_path,
+        experiment_folder=exp_folder,
+        experiment_yaml=str(exp_yaml_path),
         receipts=tuple(receipts),
     )
 
@@ -965,8 +1039,10 @@ def finalize_execution_summary(
     elapsed_s: float,
     preflight: PreflightReport | None = None,
     partial_merge_note: str = "",
+    site: SiteConfig | None = None,
+    publish_gcs_metadata: bool = True,
 ) -> ExecutionSummary:
-    """Finish monitoring, write JSON/Markdown/HTML reports and ``execution_state.json``."""
+    """Finish monitoring, write JSON/Markdown/HTML reports, ``execution_state.json``, and ``EXPERIMENT.yaml``."""
     monitor.finish_run()
     ordered = tuple(receipts)
     report: RunReport = build_run_report(
@@ -979,6 +1055,11 @@ def finalize_execution_summary(
         partial_merge_note=partial_merge_note,
     )
     rep_json, rep_md, rep_html = write_run_report(report, target_dir)
+    exp_folder = (
+        plan.experiment_folder
+        or bundle.experiment_folder
+        or format_experiment_folder(plan.sample_id, plan.experiment_name)
+    )
     summary = replace(
         bundle,
         backend=backend,
@@ -988,8 +1069,42 @@ def finalize_execution_summary(
         report_md=str(rep_md),
         report_json=str(rep_json),
         report_html=str(rep_html),
+        experiment_folder=exp_folder,
         receipts=ordered,
     )
+    (target_dir / "execution_state.json").write_text(
+        json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+
+    from . import __version__ as tsarun_ver
+
+    n_ok = sum(1 for r in ordered if r.status in {"succeeded", "skipped_existing", "cached"})
+    note = (
+        f"{plan.sample_id} {plan.experiment_name} via tsarun {tsarun_ver} "
+        f"(backend={backend}, {n_ok}/{len(ordered)} steps succeeded)"
+    )
+    if partial_merge_note:
+        note = f"{note}; {partial_merge_note}"
+    should_upload = bool(publish_gcs_metadata and site is not None and site.results_bucket)
+    try:
+        exp_yaml_path, _, _ = publish_experiment_metadata(
+            target_dir,
+            folder=exp_folder,
+            sample_id=plan.sample_id,
+            experiment_name=plan.experiment_name,
+            site=site,
+            backend=backend,
+            command=f"tsarun run --backend {backend}",
+            note=note,
+            tsarun_version=tsarun_ver,
+            upload=should_upload,
+            reindex=should_upload,
+        )
+    except RuntimeError as exc:
+        logger.warning("Failed to publish/reindex GCS experiment metadata for %s: %s", exp_folder, exc)
+        exp_yaml_path = target_dir / "EXPERIMENT.yaml"
+
+    summary = replace(summary, experiment_yaml=str(exp_yaml_path))
     (target_dir / "execution_state.json").write_text(
         json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
     )
@@ -1130,6 +1245,7 @@ def execute_local(
         elapsed_s=time.monotonic() - t_run_start,
         preflight=pf,
         partial_merge_note=partial_merge_note,
+        site=site,
     )
 
 
@@ -1270,4 +1386,5 @@ def execute_runplz(
         receipts=step_receipts,
         elapsed_s=elapsed,
         preflight=pf,
+        site=site,
     )

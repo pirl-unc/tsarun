@@ -4,15 +4,22 @@ cloud engine config emitters, controller-vs-worker dispatch classification, and 
 
 from __future__ import annotations
 
+import importlib
 import json
+import logging
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+import shutil
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .schema import PatientCase, load_yaml_or_json
+
+logger = logging.getLogger(__name__)
 
 VALID_SITE_PROVIDERS: tuple[str, ...] = (
     "local",
@@ -42,11 +49,20 @@ VALID_WDL_EXECUTORS: tuple[str, ...] = ("miniwdl", "cromwell-local", "cromwell-g
 VALID_SNAKEMAKE_EXECUTORS: tuple[str, ...] = ("local", "slurm", "googlebatch")
 VALID_CWL_RUNNERS: tuple[str, ...] = ("cwltool", "toil-cwl-runner")
 
+DEFAULT_EXPERIMENTS_BUCKET: str = "gs://tsamerge-experiments-us-east1"
 DEFAULT_GCP_RUNNER_IMAGE: str = "ghcr.io/pirl-unc/tsarun-runner:latest"
 DEFAULT_GCP_CPU_IMAGE_FAMILY: str = "ubuntu-2404-lts-amd64"
 DEFAULT_GCP_CPU_IMAGE_PROJECT: str = "ubuntu-os-cloud"
 DEFAULT_GCP_GPU_IMAGE_FAMILY: str = "ubuntu-accelerator-2404-amd64-with-nvidia-595"
 DEFAULT_GCP_GPU_IMAGE_PROJECT: str = "ubuntu-os-accelerator-images"
+
+EXPERIMENT_FOLDER_RE = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})-"
+    r"(?P<hour>\d{2})h(?P<minute>\d{2})m(?P<second>\d{2})s-"
+    r"(?P<slug>[a-z0-9][a-z0-9-]*)$"
+)
+
+GCloudRunner = Callable[[Sequence[str]], str]
 
 _INDEX_SUFFIX_CANDIDATES: dict[str, tuple[str, ...]] = {
     ".bam": (".bai",),
@@ -95,6 +111,85 @@ def normalize_gcs_prefix(uri: str) -> str:
     if not cleaned.lower().startswith("gs://") or len(cleaned) <= 5:
         raise ValueError(f"Expected a gs://bucket[/prefix] URI, got {uri!r}")
     return cleaned
+
+
+def parse_gcs_bucket_root(uri: str) -> str:
+    """Return the top-level ``gs://<bucket>`` URI for any GCS bucket or prefix URI.
+
+    Parameters
+    ----------
+    uri : str
+        GCS URI (e.g. ``"gs://tsamerge-experiments-us-east1/foo/bar"``).
+
+    Returns
+    -------
+    str
+        Root bucket URI (e.g. ``"gs://tsamerge-experiments-us-east1"``).
+    """
+    cleaned = normalize_gcs_prefix(uri)
+    if not cleaned:
+        raise ValueError("GCS URI must be non-empty")
+    bucket_name = cleaned[5:].split("/", 1)[0]
+    if not bucket_name:
+        raise ValueError(f"Invalid GCS URI: {uri!r}")
+    return f"gs://{bucket_name}"
+
+
+def format_experiment_folder(
+    sample_id: str,
+    experiment_name: str,
+    *,
+    timestamp: datetime | None = None,
+    experiment_folder: str = "",
+) -> str:
+    """Format a UTC-timestamped folder name ``YYYY-MM-DD-HHhMMmSSs-<sample>-<experiment>``.
+
+    Reuses ``tsamerge.experiments.format_experiment_folder`` when installed.
+    If ``experiment_folder`` or ``experiment_name`` already carries a valid
+    ``YYYY-MM-DD-HHhMMmSSs-<slug>`` prefix (for resuming a prior cloud run),
+    it is preserved verbatim without double-stamping.
+
+    Parameters
+    ----------
+    sample_id : str
+        Sample or patient identifier (e.g. ``"COLO829"``).
+    experiment_name : str
+        Experiment name (e.g. ``"gcp_smoke"``).
+    timestamp : datetime or None
+        Optional timestamp (converted to UTC if timezone-aware, or assumed UTC).
+        Defaults to current UTC time.
+    experiment_folder : str
+        Optional explicit folder override (already timestamped or bare slug).
+
+    Returns
+    -------
+    str
+        Canonical UTC-timestamped folder name.
+    """
+    explicit = (experiment_folder or "").strip().strip("/")
+    if explicit:
+        if EXPERIMENT_FOLDER_RE.match(explicit):
+            return explicit
+        raw_label = explicit
+    else:
+        exp_clean = (experiment_name or "").strip().strip("/")
+        if EXPERIMENT_FOLDER_RE.match(exp_clean):
+            return exp_clean
+        parts = [p.strip() for p in (sample_id, exp_clean) if p and p.strip()]
+        raw_label = "-".join(parts) or "tsarun"
+
+    try:
+        tsamerge_exp = importlib.import_module("tsamerge.experiments")
+        return str(tsamerge_exp.format_experiment_folder(raw_label, timestamp=timestamp))
+    except ImportError:
+        ts = timestamp if timestamp is not None else datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+        slug = re.sub(r"[^a-z0-9]+", "-", raw_label.lower()).strip("-")
+        slug = re.sub(r"-{2,}", "-", slug) or "tsarun"
+        return ts.strftime("%Y-%m-%d-%Hh%Mm%Ss") + f"-{slug}"
 
 
 def infer_gcp_region_from_zone(zone: str) -> str:
@@ -483,17 +578,69 @@ class SiteConfig:
             return f"{self.results_bucket.rstrip('/')}/{suffix}"
         return ""
 
-    def step_remote_prefix(self, sample_id: str, experiment_name: str, step_id: str) -> str:
-        """Return the deterministic remote GCS output directory URI for one DAG step."""
+    def experiment_remote_prefix(
+        self,
+        sample_id: str,
+        experiment_name: str,
+        *,
+        experiment_folder: str = "",
+    ) -> str:
+        """Return the canonical UTC-timestamped GCS experiment root URI under ``results_bucket``."""
         if not self.results_bucket:
             return ""
-        safe_sample = re.sub(r"[^A-Za-z0-9._-]+", "_", sample_id or "sample")
-        safe_exp = re.sub(r"[^A-Za-z0-9._-]+", "_", experiment_name or "default")
-        return f"{self.results_bucket.rstrip('/')}/{safe_sample}/{safe_exp}/steps/{step_id}"
+        folder = format_experiment_folder(
+            sample_id,
+            experiment_name,
+            experiment_folder=experiment_folder,
+        )
+        return f"{self.results_bucket.rstrip('/')}/{folder}"
 
-    def step_success_marker_uri(self, sample_id: str, experiment_name: str, step_id: str) -> str:
+    def experiment_metadata_uri(
+        self,
+        sample_id: str,
+        experiment_name: str,
+        *,
+        experiment_folder: str = "",
+    ) -> str:
+        """Return the GCS ``EXPERIMENT.yaml`` provenance URI for a run."""
+        exp_prefix = self.experiment_remote_prefix(
+            sample_id,
+            experiment_name,
+            experiment_folder=experiment_folder,
+        )
+        return f"{exp_prefix}/EXPERIMENT.yaml" if exp_prefix else ""
+
+    def step_remote_prefix(
+        self,
+        sample_id: str,
+        experiment_name: str,
+        step_id: str,
+        *,
+        experiment_folder: str = "",
+    ) -> str:
+        """Return the deterministic remote GCS output directory URI for one DAG step."""
+        exp_prefix = self.experiment_remote_prefix(
+            sample_id,
+            experiment_name,
+            experiment_folder=experiment_folder,
+        )
+        return f"{exp_prefix}/steps/{step_id}" if exp_prefix else ""
+
+    def step_success_marker_uri(
+        self,
+        sample_id: str,
+        experiment_name: str,
+        step_id: str,
+        *,
+        experiment_folder: str = "",
+    ) -> str:
         """Return the atomic GCS ``_SUCCESS.json`` receipt URI for one DAG step."""
-        prefix = self.step_remote_prefix(sample_id, experiment_name, step_id)
+        prefix = self.step_remote_prefix(
+            sample_id,
+            experiment_name,
+            step_id,
+            experiment_folder=experiment_folder,
+        )
         return f"{prefix}/_SUCCESS.json" if prefix else ""
 
     def enrich_case(self, case: PatientCase) -> PatientCase:
@@ -1023,7 +1170,11 @@ def build_magnetar_runtime_profile(site: SiteConfig) -> dict[str, Any]:
             "gcp_spot": True if site.spot else None,
             "gcp_spot_fallback_to_on_demand": True if (site.spot and site.spot_fallback_to_on_demand) else None,
             "gcp_fallback_zones": list(site.fallback_zones) or None,
-            "handoff_root": f"{site.results_bucket.rstrip('/')}/magnetar-handoff" if site.results_bucket else None,
+            "handoff_root": (
+                f"{site.work_bucket.rstrip('/')}/magnetar-handoff"
+                if site.work_bucket
+                else (f"{site.results_bucket.rstrip('/')}/magnetar-handoff" if site.results_bucket else None)
+            ),
         }
         profile.update({k: v for k, v in gcp_fields.items() if v})
     elif site.provider == "slurm":
@@ -1055,6 +1206,7 @@ def plan_step_remote_outputs(
     sample_id: str,
     experiment_name: str,
     step_id: str,
+    experiment_folder: str = "",
 ) -> dict[str, str]:
     """Compute deterministic ``gs://`` remote URIs for a step's curated outputs.
 
@@ -1070,13 +1222,20 @@ def plan_step_remote_outputs(
         Experiment name.
     step_id : str
         DAG step identifier.
+    experiment_folder : str
+        Canonical UTC-timestamped folder name shared across every step in the plan.
 
     Returns
     -------
     dict[str, str]
         Output key -> ``gs://...`` URI map (empty when ``site.results_bucket`` is unset).
     """
-    prefix = site.step_remote_prefix(sample_id, experiment_name, step_id)
+    prefix = site.step_remote_prefix(
+        sample_id,
+        experiment_name,
+        step_id,
+        experiment_folder=experiment_folder,
+    )
     if not prefix:
         return {}
     remote: dict[str, str] = {}
@@ -1377,3 +1536,284 @@ def wrap_shell_with_gcs_staging(
         )
 
     return "\n".join(lines), staged_map
+
+
+def render_experiment_yaml(
+    *,
+    folder: str,
+    uri: str,
+    sample_id: str,
+    experiment_name: str,
+    backend: str = "",
+    command: str = "",
+    note: str = "",
+    tsarun_version: str = "",
+    timestamp_utc: str = "",
+    shared_dependencies: Sequence[str] = (),
+) -> str:
+    """Render a ``tsamerge.experiment.v1`` ``EXPERIMENT.yaml`` document for a ``tsarun`` run.
+
+    Delegates to ``tsamerge.experiments.render_experiment_yaml`` when
+    ``tsamerge>=0.7.8`` is installed, and emits the identical YAML schema
+    directly otherwise.
+
+    Parameters
+    ----------
+    folder : str
+        Canonical UTC-timestamped folder name.
+    uri : str
+        Remote GCS URI (or empty string for local-only plans).
+    sample_id : str
+        Sample or patient identifier.
+    experiment_name : str
+        Experiment label from ``ExperimentSpec``.
+    backend : str
+        Execution backend label (e.g. ``"runplz:gcp"``, ``"local"``, ``"script"``).
+    command : str
+        Command label recorded in provenance.
+    note : str
+        Human-readable run summary.
+    tsarun_version : str
+        Package version string recorded alongside the command.
+    timestamp_utc : str
+        Optional explicit ISO-8601 UTC timestamp (inferred from ``folder`` if omitted).
+    shared_dependencies : Sequence[str]
+        Optional shared GCS cache URIs referenced by this experiment.
+
+    Returns
+    -------
+    str
+        YAML document text.
+    """
+    ts_utc = timestamp_utc.strip()
+    if not ts_utc:
+        m = EXPERIMENT_FOLDER_RE.match(folder.strip().strip("/"))
+        if m:
+            ts_utc = (
+                f"{m.group('year')}-{m.group('month')}-{m.group('day')}"
+                f"T{m.group('hour')}:{m.group('minute')}:{m.group('second')}Z"
+            )
+        else:
+            ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    eff_cmd = command.strip() or f"tsarun run ({backend or 'script'})"
+    ver_tag = f"tsarun {tsarun_version}".strip() if tsarun_version else "tsarun"
+    eff_note = note.strip() or f"{sample_id} {experiment_name} ({ver_tag}, backend={backend or 'script'})".strip()
+    deps = tuple(str(d).strip() for d in shared_dependencies if str(d).strip())
+
+    try:
+        tsamerge_pkg = importlib.import_module("tsamerge")
+        tsamerge_exp = importlib.import_module("tsamerge.experiments")
+        tsamerge_ver = str(getattr(tsamerge_pkg, "__version__", ""))
+        rec = tsamerge_exp.ExperimentRecord(
+            folder=folder,
+            uri=uri,
+            timestamp_utc=ts_utc,
+            sample_id=sample_id,
+            tsamerge_version=tsamerge_ver,
+            command=eff_cmd,
+            note=eff_note,
+            timestamp_source=f"{ver_tag} plan timestamp (UTC)",
+            source_retention="primary_in_bucket",
+            original_uris=(),
+            shared_dependencies=deps,
+        )
+        return str(tsamerge_exp.render_experiment_yaml(rec))
+    except ImportError:
+        lines = [
+            "schema: tsamerge.experiment.v1",
+            f"folder: {folder}",
+            f"uri: {json.dumps(uri) if not uri else uri}",
+            f"timestamp_utc: {json.dumps(ts_utc)}",
+            f"timestamp_source: {json.dumps(f'{ver_tag} plan timestamp (UTC)')}",
+            f"sample_id: {sample_id or json.dumps('')}",
+            'tsamerge_version: ""',
+            f"command: {json.dumps(eff_cmd)}",
+            f"note: {json.dumps(eff_note)}",
+            "source_retention: primary_in_bucket",
+            "original_uris: []",
+        ]
+        if deps:
+            lines.append("shared_dependencies:")
+            for dep in deps:
+                lines.append(f"  - {dep}")
+        else:
+            lines.append("shared_dependencies: []")
+        return "\n".join(lines) + "\n"
+
+
+def run_gcloud_storage(args: Sequence[str]) -> str:
+    """Execute ``gcloud storage <args>`` (with ``/snap/bin/gcloud`` fallback) and return stdout."""
+    gcloud_bin = shutil.which("gcloud") or (
+        "/snap/bin/gcloud" if Path("/snap/bin/gcloud").is_file() else None
+    )
+    if not gcloud_bin:
+        raise RuntimeError(
+            "Google Cloud SDK ('gcloud') not found on PATH or at /snap/bin/gcloud."
+        )
+    proc = subprocess.run([gcloud_bin, "storage", *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"gcloud storage {' '.join(args)} failed (exit {proc.returncode}): {err}")
+    return proc.stdout
+
+
+def reindex_experiments_bucket(
+    results_bucket: str,
+    *,
+    region: str = "US-EAST1",
+    runner: GCloudRunner | None = None,
+) -> bool:
+    """Refresh root ``INDEX.yaml``, ``MANIFEST.tsv``, and ``README.md`` via ``tsamerge``.
+
+    Parameters
+    ----------
+    results_bucket : str
+        GCS bucket or prefix URI (root bucket is extracted automatically).
+    region : str
+        GCP region label recorded in ``INDEX.yaml`` (default ``"US-EAST1"``).
+    runner : callable or None
+        Optional ``gcloud storage`` command runner injected for deterministic tests.
+
+    Returns
+    -------
+    bool
+        ``True`` if reindexing succeeded, ``False`` if ``tsamerge`` is unavailable.
+    """
+    root_bucket = parse_gcs_bucket_root(results_bucket)
+    eff_region = (region or "US-EAST1").strip().upper()
+    try:
+        tsamerge_exp = importlib.import_module("tsamerge.experiments")
+        tsamerge_exp.reindex_experiments_bucket(bucket=root_bucket, region=eff_region, runner=runner)
+        return True
+    except ImportError:
+        pass
+
+    if runner is not None:
+        logger.warning(
+            "tsamerge>=0.7.8 not installed; cannot invoke custom runner reindex for %s",
+            root_bucket,
+        )
+        return False
+
+    tsamerge_bin = shutil.which("tsamerge")
+    if not tsamerge_bin:
+        logger.warning(
+            "tsamerge CLI not found on PATH; skipping bucket reindex for %s",
+            root_bucket,
+        )
+        return False
+
+    proc = subprocess.run(
+        [tsamerge_bin, "experiments", "reindex", "--bucket", root_bucket, "--region", eff_region],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"tsamerge experiments reindex failed for {root_bucket}: {err}")
+    return True
+
+
+def publish_experiment_metadata(
+    target_dir: str | Path,
+    *,
+    folder: str,
+    sample_id: str,
+    experiment_name: str,
+    site: SiteConfig | None = None,
+    backend: str = "",
+    command: str = "",
+    note: str = "",
+    tsarun_version: str = "",
+    upload: bool = True,
+    reindex: bool = True,
+    runner: GCloudRunner | None = None,
+) -> tuple[Path, str, bool]:
+    """Write ``EXPERIMENT.yaml`` locally and optionally publish + reindex it in GCS.
+
+    Parameters
+    ----------
+    target_dir : str or Path
+        Local run output directory.
+    folder : str
+        Canonical UTC-timestamped folder name.
+    sample_id : str
+        Sample or patient identifier.
+    experiment_name : str
+        Experiment name.
+    site : SiteConfig or None
+        Active site profile. When ``site.results_bucket`` is set and ``upload=True``,
+        ``EXPERIMENT.yaml`` and curated run summaries are uploaded to
+        ``<results_bucket>/<folder>/``.
+    backend : str
+        Execution backend string (e.g. ``"runplz:gcp"``, ``"local"``, ``"script"``).
+    command : str
+        Command label recorded in ``EXPERIMENT.yaml``.
+    note : str
+        Human-readable run summary.
+    tsarun_version : str
+        Installed ``tsarun`` version string.
+    upload : bool
+        When ``True`` and ``site.results_bucket`` is configured, upload metadata and
+        curated summaries to GCS.
+    reindex : bool
+        When ``True`` (and ``upload=True``), call :func:`reindex_experiments_bucket`
+        so root ``INDEX.yaml``, ``MANIFEST.tsv``, and ``README.md`` stay in sync.
+    runner : callable or None
+        Optional ``gcloud storage`` command runner replacing :func:`run_gcloud_storage`.
+
+    Returns
+    -------
+    tuple[Path, str, bool]
+        ``(local_experiment_yaml_path, remote_experiment_yaml_uri, reindexed)``.
+    """
+    out_dir = Path(target_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exp_prefix = (
+        site.experiment_remote_prefix(sample_id, experiment_name, experiment_folder=folder)
+        if (site is not None and site.results_bucket)
+        else ""
+    )
+    exp_uri = f"{exp_prefix}/" if exp_prefix else ""
+    remote_yaml_uri = f"{exp_prefix}/EXPERIMENT.yaml" if exp_prefix else ""
+
+    yaml_text = render_experiment_yaml(
+        folder=folder,
+        uri=exp_uri,
+        sample_id=sample_id,
+        experiment_name=experiment_name,
+        backend=backend,
+        command=command,
+        note=note,
+        tsarun_version=tsarun_version,
+    )
+    local_yaml = out_dir / "EXPERIMENT.yaml"
+    local_yaml.write_text(yaml_text, encoding="utf-8")
+
+    reindexed = False
+    if upload and exp_prefix and site is not None:
+        exec_gcloud = runner or run_gcloud_storage
+        curated_names = (
+            "EXPERIMENT.yaml",
+            "plan.json",
+            "dag.md",
+            "execution_state.json",
+            "report.md",
+            "report.html",
+            "site.json",
+            f"{sample_id}_tsamerge_runs.tsv",
+            f"{sample_id}_tsamerge_runs.json",
+        )
+        to_upload = [str(out_dir / name) for name in curated_names if (out_dir / name).is_file()]
+        if to_upload:
+            exec_gcloud(["cp", *to_upload, f"{exp_prefix}/"])
+        if reindex:
+            reindexed = reindex_experiments_bucket(
+                site.results_bucket,
+                region=(site.region or "US-EAST1").upper(),
+                runner=runner,
+            )
+
+    return local_yaml, remote_yaml_uri, reindexed

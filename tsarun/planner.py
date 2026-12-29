@@ -9,6 +9,7 @@ import json
 import shlex
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,7 @@ from .schema import (
 from .site import (
     SiteConfig,
     classify_execution_scope,
+    format_experiment_folder,
     is_gcs_uri,
     plan_step_remote_outputs,
     wrap_shell_with_gcs_staging,
@@ -259,6 +261,7 @@ class ExecutionPlan:
     skipped: tuple[SkippedPlanItem, ...] = ()
     tsamerge_step_id: str = ""
     site: dict[str, Any] = field(default_factory=dict)
+    experiment_folder: str = ""
 
     def step_map(self) -> dict[str, PlannedStep]:
         return {s.step_id: s for s in self.steps}
@@ -365,6 +368,8 @@ class ExecutionPlan:
         }
         if self.site:
             out["site"] = dict(self.site)
+        if self.experiment_folder:
+            out["experiment_folder"] = self.experiment_folder
         return out
 
 
@@ -430,11 +435,19 @@ class _PlanBuilder:
         out_dir: Path,
         *,
         site: SiteConfig | None = None,
+        experiment_folder: str = "",
+        run_timestamp: datetime | None = None,
     ) -> None:
         self.site = site
         self.case = site.enrich_case(case) if site is not None else case
         self.experiment = experiment
         self.out_dir = out_dir
+        self.experiment_folder = format_experiment_folder(
+            self.case.sample_id,
+            self.experiment.name,
+            timestamp=run_timestamp,
+            experiment_folder=experiment_folder,
+        )
         self.steps: dict[str, PlannedStep] = {}
         self.remote_by_local_path: dict[str, str] = {}
         self.tsa_runs: list[PlannedTSARun] = []
@@ -454,6 +467,7 @@ class _PlanBuilder:
                 sample_id=self.case.sample_id,
                 experiment_name=self.experiment.name,
                 step_id=step.step_id,
+                experiment_folder=self.experiment_folder,
             )
 
         shell_cmd = step.shell_command
@@ -491,7 +505,10 @@ class _PlanBuilder:
 
         if self.site is not None:
             marker_uri = self.site.step_success_marker_uri(
-                self.case.sample_id, self.experiment.name, step.step_id
+                self.case.sample_id,
+                self.experiment.name,
+                step.step_id,
+                experiment_folder=self.experiment_folder,
             )
             nf_cache_uri = (
                 self.site.nextflow_cache_gcs_uri(self.case.sample_id, self.experiment.name)
@@ -1951,6 +1968,7 @@ class _PlanBuilder:
             skipped=tuple(self.skipped),
             tsamerge_step_id=tsamerge_sid,
             site=self.site.to_dict() if self.site is not None else {},
+            experiment_folder=self.experiment_folder,
         )
 
 
@@ -1960,9 +1978,18 @@ def plan_experiment(
     *,
     out_dir: str | Path = "./tsarun_out",
     site: SiteConfig | None = None,
+    experiment_folder: str = "",
+    run_timestamp: datetime | None = None,
 ) -> ExecutionPlan:
     """Compile a :class:`PatientCase` and :class:`ExperimentSpec` into a deduplicated DAG :class:`ExecutionPlan`."""
-    return _PlanBuilder(case, experiment, Path(out_dir), site=site).build()
+    return _PlanBuilder(
+        case,
+        experiment,
+        Path(out_dir),
+        site=site,
+        experiment_folder=experiment_folder,
+        run_timestamp=run_timestamp,
+    ).build()
 
 
 def validate_plan_provenance(plan: ExecutionPlan, case: PatientCase | None = None) -> list[str]:

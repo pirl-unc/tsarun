@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,15 +18,21 @@ from tsarun.runners import execute_runplz, render_runplz_app, write_script_bundl
 from tsarun.schedule import build_compute_schedule
 from tsarun.schema import ExperimentSpec, PatientCase, TrackSpec
 from tsarun.site import (
+    DEFAULT_EXPERIMENTS_BUCKET,
     DEFAULT_GCP_CPU_IMAGE_FAMILY,
     DEFAULT_GCP_CPU_IMAGE_PROJECT,
     DEFAULT_GCP_GPU_IMAGE_FAMILY,
     DEFAULT_GCP_GPU_IMAGE_PROJECT,
+    EXPERIMENT_FOLDER_RE,
     VALID_RUNPLZ_TARGETS,
     SiteConfig,
     classify_execution_scope,
+    format_experiment_folder,
     index_sidecar_uris,
+    parse_gcs_bucket_root,
+    publish_experiment_metadata,
     render_cromwell_gcp_batch_config,
+    render_experiment_yaml,
     render_nextflow_gcp_batch_config,
     render_nextflow_slurm_config,
 )
@@ -102,7 +109,7 @@ def test_shared_nextflow_gcp_batch_and_slurm_configs(tmp_path: Path) -> None:
 
     nf_gcp = render_nextflow_gcp_batch_config(gcp, sample_id="COLO829", experiment_name="exp1")
     assert "executor = 'google-batch'" in nf_gcp
-    assert "workDir = 'gs://pirl-tsarun-work/nextflow-work/COLO829/exp1'" in nf_gcp
+    assert "workDir = 'gs://igi-sbx-984037-workflows/tsarun/nextflow-work/COLO829/exp1'" in nf_gcp
     assert "project = 'lccc-rubinsteyn-vincent-labs'" in nf_gcp
     assert "location = 'us-east1'" in nf_gcp
     assert "spot = true" in nf_gcp
@@ -427,13 +434,17 @@ def test_gcs_cross_stage_staging_sidecars_and_preflight_scope(tmp_path: Path) ->
     by_id = plan.step_map()
 
     # Worker step with direct gs:// inputs localizes BAMs, .bai sidecars, reference FASTA, and rewrites CWL JSON
+    assert EXPERIMENT_FOLDER_RE.match(plan.experiment_folder)
+    assert plan.experiment_folder.endswith("-colo829-gcs-staging-test")
+    exp_gcs_prefix = f"gs://tsamerge-experiments-us-east1/{plan.experiment_folder}"
+
     cwl_step = by_id["s1_smaht_dac_t0_pacbio"]
     assert cwl_step.execution_scope == "worker"
     assert "_tsarun_gcs cp" in cwl_step.shell_command
     assert ".bam.bai" in cwl_step.shell_command
     assert "GRCh38.d1.vd1.fa.fai" in cwl_step.shell_command
-    assert "gs://pirl-tsarun-results/COLO829/gcs_staging_test/steps/s1_smaht_dac_t0_pacbio/" in cwl_step.shell_command
-    assert cwl_step.remote_outputs["somatic_vcf"].startswith("gs://pirl-tsarun-results/")
+    assert f"{exp_gcs_prefix}/steps/s1_smaht_dac_t0_pacbio/" in cwl_step.shell_command
+    assert cwl_step.remote_outputs["somatic_vcf"].startswith(f"{exp_gcs_prefix}/steps/s1_smaht_dac_t0_pacbio/")
 
     # Controller step does NOT localize direct gs:// inputs onto controller disk, only publishes curated outputs
     mag_step = by_id["s1_magnetar_t0_ilmn"]
@@ -445,7 +456,7 @@ def test_gcs_cross_stage_staging_sidecars_and_preflight_scope(tmp_path: Path) ->
     top_step = by_id["s3_magnetar_varcode_topiary_t0_ilmn"]
     assert top_step.execution_scope == "worker"
     assert "export PYENSEMBL_CACHE_DIR=/refs/pyensembl" in top_step.shell_command
-    assert "gs://pirl-tsarun-results/COLO829/gcs_staging_test/steps/s1_magnetar_t0_ilmn/COLO829_T0_ILMN.somatic.vcf.gz" in top_step.shell_command
+    assert f"{exp_gcs_prefix}/steps/s1_magnetar_t0_ilmn/COLO829_T0_ILMN.somatic.vcf.gz" in top_step.shell_command
     assert "python3 -m tsarun.prep stamp-provenance-header" in top_step.shell_command
 
     # Preflight on backend="runplz" delegates worker-only binaries instead of failing locally
@@ -697,3 +708,146 @@ def test_real_lccc_gcp_manifests_and_magnetar_private_vpc_passthrough(tmp_path: 
     assert len(colo_plan.steps) >= 5
     colo_bundle = write_script_bundle(colo_plan, out_dir=tmp_path / "colo", case=colo_case, site=lccc)
     compile(Path(colo_bundle.runplz_script).read_text(encoding="utf-8"), "colo_runplz_app.py", "exec")
+
+
+def test_unified_tsamerge_experiments_bucket_timestamp_and_metadata(tmp_path: Path) -> None:
+    import shutil
+
+    from tsarun.site import build_magnetar_runtime_profile
+
+    # Both GCP site profiles target gs://tsamerge-experiments-us-east1 and keep transient scratch in work_bucket
+    for site_rel in ("sites/gcp.yaml", "sites/gcp_lccc.yaml"):
+        site = SiteConfig.from_file(EXAMPLES / site_rel)
+        assert site.results_bucket == DEFAULT_EXPERIMENTS_BUCKET
+        assert site.work_bucket == "gs://igi-sbx-984037-workflows/tsarun"
+        prof = build_magnetar_runtime_profile(site)
+        assert prof["handoff_root"] == "gs://igi-sbx-984037-workflows/tsarun/magnetar-handoff"
+
+    assert parse_gcs_bucket_root("gs://tsamerge-experiments-us-east1/nested/sub") == DEFAULT_EXPERIMENTS_BUCKET
+
+    # Canonical UTC timestamp naming + idempotent preservation of an existing timestamped folder for resume
+    est = timezone(timedelta(hours=-5))
+    ts = datetime(2026, 12, 29, 13, 30, 45, tzinfo=est)
+    folder = format_experiment_folder("COLO829", "gcp_smoke", timestamp=ts)
+    assert folder == "2026-12-29-18h30m45s-colo829-gcp-smoke"
+    assert format_experiment_folder("COLO829", "gcp_smoke", experiment_folder=folder) == folder
+    assert format_experiment_folder("COLO829", folder) == folder
+
+    # Planning pins one shared UTC folder across every step and supports CLI --experiment-folder resume
+    lccc = SiteConfig.from_file(EXAMPLES / "sites/gcp_lccc.yaml")
+    out_dir = tmp_path / "pinned_run"
+    rc = main(
+        [
+            "plan",
+            "--case",
+            str(EXAMPLES / "colo829/case_colo829_gcp_lccc.yaml"),
+            "--site",
+            str(EXAMPLES / "sites/gcp_lccc.yaml"),
+            "--name",
+            "gcp_smoke",
+            "--experiment-folder",
+            folder,
+            "--timepoints",
+            "T0",
+            "--sequencing",
+            "ILMN",
+            "--genomics",
+            "magnetar",
+            "--orf",
+            "varcode",
+            "--epitope",
+            "topiary",
+            "-o",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "EXPERIMENT.yaml").is_file()
+    exp_doc = yaml.safe_load((out_dir / "EXPERIMENT.yaml").read_text(encoding="utf-8"))
+    assert exp_doc["schema"] == "tsamerge.experiment.v1"
+    assert exp_doc["folder"] == folder
+    assert exp_doc["uri"] == f"{DEFAULT_EXPERIMENTS_BUCKET}/{folder}/"
+    assert exp_doc["sample_id"] == "COLO829"
+    assert exp_doc["timestamp_utc"] == "2026-12-29T18:30:45Z"
+
+    plan_doc = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+    assert plan_doc["experiment_folder"] == folder
+    for st in plan_doc["steps"]:
+        for remote_uri in st["remote_outputs"].values():
+            assert remote_uri.startswith(f"{DEFAULT_EXPERIMENTS_BUCKET}/{folder}/steps/{st['step_id']}/")
+
+    rp_src = (out_dir / "runplz_app.py").read_text(encoding="utf-8")
+    assert f"'folder': {folder!r}" in rp_src
+    assert f"'results_bucket': {DEFAULT_EXPERIMENTS_BUCKET!r}" in rp_src
+
+    # Verify publish_experiment_metadata uploads EXPERIMENT.yaml + summaries and triggers reindex
+    gcs_root = tmp_path / "fake_gcs"
+    calls: list[list[str]] = []
+
+    def fake_gcloud(args):
+        cmd = list(args)
+        calls.append(cmd)
+        sub = cmd[0]
+        if sub == "cp":
+            dst_uri = cmd[-1]
+            dst_dir = gcs_root / dst_uri[5:].lstrip("/")
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for src in cmd[1:-1]:
+                sp = Path(src)
+                shutil.copy2(sp, dst_dir / sp.name)
+            return ""
+        if sub == "cat":
+            p = gcs_root / cmd[1][5:].lstrip("/")
+            if not p.is_file():
+                raise RuntimeError(f"not found: {cmd[1]}")
+            return p.read_text(encoding="utf-8")
+        if sub == "ls":
+            recursive = "-r" in cmd
+            target = cmd[-1]
+            p = gcs_root / target[5:].lstrip("/")
+            if not p.exists():
+                raise RuntimeError(f"missing: {target}")
+            if not recursive:
+                base = target.rstrip("/") + "/"
+                return "\n".join(
+                    f"{base}{c.name}/" if c.is_dir() else f"{base}{c.name}" for c in sorted(p.iterdir())
+                ) + "\n"
+            files = sorted(f for f in p.rglob("*") if f.is_file())
+            total = sum(f.stat().st_size for f in files)
+            return f"TOTAL: {len(files)} objects, {total} bytes\n"
+        raise RuntimeError(f"unsupported fake cmd: {cmd}")
+
+    local_yaml, remote_yaml, reindexed = publish_experiment_metadata(
+        out_dir,
+        folder=folder,
+        sample_id="COLO829",
+        experiment_name="gcp_smoke",
+        site=lccc,
+        backend="runplz:gcp",
+        note="Verified smoke run",
+        upload=True,
+        reindex=True,
+        runner=fake_gcloud,
+    )
+    assert local_yaml.is_file()
+    assert remote_yaml == f"{DEFAULT_EXPERIMENTS_BUCKET}/{folder}/EXPERIMENT.yaml"
+    uploaded_yaml = gcs_root / "tsamerge-experiments-us-east1" / folder / "EXPERIMENT.yaml"
+    assert uploaded_yaml.is_file()
+    assert "Verified smoke run" in uploaded_yaml.read_text(encoding="utf-8")
+    assert any(c[0] == "cp" for c in calls)
+    if reindexed:
+        assert (gcs_root / "tsamerge-experiments-us-east1" / "INDEX.yaml").is_file()
+        assert folder in (gcs_root / "tsamerge-experiments-us-east1" / "INDEX.yaml").read_text(encoding="utf-8")
+
+    # Standalone render_experiment_yaml round-trips cleanly via yaml.safe_load
+    raw_yaml = render_experiment_yaml(
+        folder=folder,
+        uri=f"{DEFAULT_EXPERIMENTS_BUCKET}/{folder}/",
+        sample_id="COLO829",
+        experiment_name="gcp_smoke",
+        backend="local",
+        note="Unit check",
+    )
+    parsed = yaml.safe_load(raw_yaml)
+    assert parsed["folder"] == folder
+    assert parsed["note"] == "Unit check"

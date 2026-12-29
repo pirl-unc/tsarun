@@ -20,8 +20,8 @@ subnet: default
 no_address: false
 iap_tunnel: false
 scopes: storage-rw
-work_bucket: gs://pirl-tsarun-work
-results_bucket: gs://pirl-tsarun-results
+work_bucket: gs://igi-sbx-984037-workflows/tsarun
+results_bucket: gs://tsamerge-experiments-us-east1
 spot: true
 spot_fallback_to_on_demand: true
 machine_type: n2-standard-16
