@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tsarun"
-version = "0.7.1"
+version = "0.7.2"
 description = "Meta-orchestrator and upstream pipeline catalog for short-read, long-read, and hybrid cancer genomics and tumor-specific antigen (TSA) workflows feeding tsamerge"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0",
