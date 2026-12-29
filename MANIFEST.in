@@ -1,0 +1,12 @@
+include LICENSE
+include README.md
+recursive-include tests *.py
+recursive-include tests/data *
+recursive-include examples *.yaml *.md
+prune runs
+prune .venv
+prune .pytest_cache
+prune .ruff_cache
+prune dist
+prune build
+global-exclude __pycache__ *.py[cod] .DS_Store

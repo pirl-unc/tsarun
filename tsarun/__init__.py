@@ -1,6 +1,6 @@
 """tsarun: Meta-orchestrator, compute scheduler, live monitor, and upstream pipeline catalog feeding tsamerge."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 from .builders import (
     BuiltCommand,
